@@ -1,0 +1,226 @@
+{
+  "exp_id": "E02",
+  "hypothesis": "Loc so 0 cau truc (chi giu dong SKU da mo ban trong Train fold)",
+  "model_name": "lightgbm_tweedie",
+  "val_wrmsse_mean": 0.7963714025522863,
+  "val_wrmsse_std": 0.05814812226657552,
+  "fold_wrmsse": [
+    0.8561115866636795,
+    0.7848677394243699,
+    0.8592485614421815,
+    0.7800455115912062,
+    0.7015836136399948
+  ],
+  "fold_level_wrmsse": {
+    "0": {
+      "1": 0.6081685109792085,
+      "2": 0.6487829516742625,
+      "3": 0.7763976417569013,
+      "4": 0.6954289624226816,
+      "5": 0.8560064970861223,
+      "6": 0.7865381182602212,
+      "7": 0.9084355886416465,
+      "8": 0.8854552725819604,
+      "9": 0.9704999137772936,
+      "10": 1.1261972219617555,
+      "11": 1.0552307083997607,
+      "12": 0.9561976524223417
+    },
+    "1": {
+      "1": 0.538409228360875,
+      "2": 0.602265808700178,
+      "3": 0.6899216875112528,
+      "4": 0.575151716211948,
+      "5": 0.7490046060177481,
+      "6": 0.6939716742192269,
+      "7": 0.8174691934930389,
+      "8": 0.7993194963223857,
+      "9": 0.9118773141085537,
+      "10": 1.074125672144157,
+      "11": 1.0246597380274625,
+      "12": 0.9422367379756125
+    },
+    "2": {
+      "1": 0.7245800493649138,
+      "2": 0.7168293168129839,
+      "3": 0.7665994571979605,
+      "4": 0.7233477536574473,
+      "5": 0.8117322765358741,
+      "6": 0.7504144148393112,
+      "7": 0.8259741204777374,
+      "8": 0.831163889019904,
+      "9": 0.8921345344779993,
+      "10": 1.1745199601943495,
+      "11": 1.0982731710352847,
+      "12": 0.9954137936924106
+    },
+    "3": {
+      "1": 0.5867187865820358,
+      "2": 0.6505890329811596,
+      "3": 0.7376725782554076,
+      "4": 0.6048039818207084,
+      "5": 0.6655871878662366,
+      "6": 0.7056942955284249,
+      "7": 0.7546374600933246,
+      "8": 0.8176357965443523,
+      "9": 0.8676540278843976,
+      "10": 1.0279170996943572,
+      "11": 1.004072257435085,
+      "12": 0.9375636344089858
+    },
+    "4": {
+      "1": 0.4965946598257205,
+      "2": 0.5366116774092085,
+      "3": 0.6119556625864625,
+      "4": 0.520916133067441,
+      "5": 0.6055913391353973,
+      "6": 0.5980106634429051,
+      "7": 0.6762581208097306,
+      "8": 0.7001653263471979,
+      "9": 0.7722078845188467,
+      "10": 0.9996408679153668,
+      "11": 0.9813205255353855,
+      "12": 0.9197305030862745
+    }
+  },
+  "train_time_sec": 1330.7282806000003,
+  "peak_ram_mb": 4500.16796875,
+  "min_pred": 0.0,
+  "oof_mean": 1.245020866394043,
+  "all_preds_finite": true,
+  "decision": "keep",
+  "notes": "obj=tweedie; p=1.1; n_feats=17; n_est=200; best_iters=[200, 200, 200, 200, 200]; delta_vs_ref=-0.0061; folds=[0.9068, 0.8348, 0.9106, 0.8229, 0.7424]",
+  "satisficing": {
+    "train_time_ok": true,
+    "ram_ok": true,
+    "non_negative_ok": true,
+    "all_passed": true
+  },
+  "oof_path": "models/v2_m5_guide_wrmsse/oof_e02_lightgbm_tweedie.npy",
+  "meta_path": "models/v2_m5_guide_wrmsse/e02_lightgbm_tweedie_meta.json",
+  "feature_spec": {
+    "filter_structural_zeros": true,
+    "use_lag_rolling": false,
+    "use_loo_te": false,
+    "use_price_snap_interactions": false
+  },
+  "feature_names": [
+    "item_id",
+    "dept_id",
+    "cat_id",
+    "store_id",
+    "state_id",
+    "wday",
+    "month",
+    "year",
+    "mday",
+    "event_name_1",
+    "event_type_1",
+    "event_name_2",
+    "event_type_2",
+    "snap_CA",
+    "snap_TX",
+    "snap_WI",
+    "sell_price"
+  ],
+  "lgb_params": {
+    "objective": "tweedie",
+    "tweedie_variance_power": 1.1,
+    "metric": "rmse",
+    "learning_rate": 0.05,
+    "num_leaves": 63,
+    "min_child_samples": 50,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "random_state": 42,
+    "data_random_seed": 42,
+    "feature_fraction_seed": 42,
+    "bagging_seed": 42,
+    "deterministic": true,
+    "force_col_wise": true,
+    "n_jobs": -1,
+    "verbose": -1
+  },
+  "n_estimators_budget": 200,
+  "early_stopping_rounds": 50,
+  "fold_best_iterations": [
+    200,
+    200,
+    200,
+    200,
+    200
+  ],
+  "fold_times_sec": [
+    258.8149771999997,
+    257.81399240000246,
+    259.6847548000005,
+    278.7219183999987,
+    275.07272620000003
+  ],
+  "fold_train_rows": [
+    41760422,
+    42613542,
+    43466893,
+    44320517,
+    45174237
+  ],
+  "reference_wrmsse": 0.8043189582550333,
+  "model_files": [
+    "models/e02_lgbm_fold_0.txt",
+    "models/e02_lgbm_fold_1.txt",
+    "models/e02_lgbm_fold_2.txt",
+    "models/e02_lgbm_fold_3.txt",
+    "models/e02_lgbm_fold_4.txt"
+  ],
+  "reproducibility": {
+    "seed": 42,
+    "python_version": "3.12.16",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "packages": {
+      "numpy": "2.5.5",
+      "pandas": "3.1.1",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.18.1",
+      "lightgbm": "4.7.0",
+      "catboost": "1.2.10",
+      "xgboost": "3.5.0",
+      "optuna": "5.1.0",
+      "pandera": "0.37.1"
+    }
+  },
+  "metric_version": "m5_guide_leading_zero_v2",
+  "structural_zero_version": "causal_release_price_gt0_v2",
+  "result_origin": "postprocessed_mask_and_rescored_from_v1_oof",
+  "oof_release_zero_audit_before": {
+    "compliant": false,
+    "n_unreleased_cells": 1065,
+    "n_unreleased_positive": 1065,
+    "n_unreleased_nonzero": 1065,
+    "max_unreleased_pred": 3.7687015533447266,
+    "per_fold_positive": [
+      600,
+      369,
+      96,
+      0,
+      0
+    ]
+  },
+  "oof_release_zero_audit": {
+    "compliant": true,
+    "n_unreleased_cells": 1065,
+    "n_unreleased_positive": 0,
+    "n_unreleased_nonzero": 0,
+    "max_unreleased_pred": 0.0,
+    "per_fold_positive": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "legacy_val_wrmsse_mean": 0.8435052306058841,
+  "oof_sha256": "e91eeaf53bf3303e660ef5cb31b35ad12810d066d25bc821937c8588eac85ba0",
+  "fingerprint_algorithm": "sha256"
+}

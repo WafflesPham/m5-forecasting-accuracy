@@ -1,0 +1,219 @@
+{
+  "exp_id": "E13",
+  "hypothesis": "PyTorch Residual MLP + Entity Embeddings neo goc origin o cap L9 (Store x Dept) + Damped Proportional Reconciliation L9->L12 qua Nested LOFO",
+  "model_name": "mlp_l9_entity_embeddings",
+  "val_wrmsse_mean": 0.6381156064043518,
+  "val_wrmsse_std": 0.05751546557360464,
+  "fold_wrmsse": [
+    0.6425991023738723,
+    0.659458955885779,
+    0.6963080002201372,
+    0.6637393092387439,
+    0.5284726643032263
+  ],
+  "fold_level_wrmsse": {
+    "0": {
+      "1": 0.3965508731907272,
+      "2": 0.4507041131288908,
+      "3": 0.4927413903055944,
+      "4": 0.42489586212897446,
+      "5": 0.5027256100991486,
+      "6": 0.5101592495351058,
+      "7": 0.5774859257144924,
+      "8": 0.5734064116057308,
+      "9": 0.6357498812611291,
+      "10": 1.064978719093058,
+      "11": 1.0402081147396849,
+      "12": 1.0415830776839314
+    },
+    "1": {
+      "1": 0.43768205106277075,
+      "2": 0.46653517575291187,
+      "3": 0.5044183728630495,
+      "4": 0.5220145420707119,
+      "5": 0.5384809571504864,
+      "6": 0.5427965418261942,
+      "7": 0.5738391729945368,
+      "8": 0.5852142899687429,
+      "9": 0.6344894450920286,
+      "10": 1.042283414672724,
+      "11": 1.0270327190051873,
+      "12": 1.0387207881700022
+    },
+    "2": {
+      "1": 0.46281000458589394,
+      "2": 0.49975308983612154,
+      "3": 0.5446485700254656,
+      "4": 0.5047590067968079,
+      "5": 0.6002211792543748,
+      "6": 0.5522751422493567,
+      "7": 0.6486790623239863,
+      "8": 0.6036550279528891,
+      "9": 0.6996453157716472,
+      "10": 1.0909723236794306,
+      "11": 1.0745564243095047,
+      "12": 1.0737208558561666
+    },
+    "3": {
+      "1": 0.39150716926161605,
+      "2": 0.4791961564171128,
+      "3": 0.5783940123634128,
+      "4": 0.4462680307977124,
+      "5": 0.4772600502503535,
+      "6": 0.5407340318015977,
+      "7": 0.5759186467961593,
+      "8": 0.6508574422461374,
+      "9": 0.6931797685834606,
+      "10": 1.0479947904561984,
+      "11": 1.039787461861397,
+      "12": 1.0437741500297681
+    },
+    "4": {
+      "1": 0.19092907935011832,
+      "2": 0.31202178545321946,
+      "3": 0.41361787525120464,
+      "4": 0.2533830277614137,
+      "5": 0.3484503497196519,
+      "6": 0.38145230307450806,
+      "7": 0.4514904415482536,
+      "8": 0.4904464551426211,
+      "9": 0.5574010491816577,
+      "10": 0.9592681880150955,
+      "11": 0.9788949439660202,
+      "12": 1.00431647317495
+    }
+  },
+  "train_time_sec": 356.51,
+  "peak_ram_mb": 2449.9,
+  "peak_vram_mb": 504.51,
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "param_count": 84367,
+  "min_pred": 0.0,
+  "oof_mean": 1.2939645051956177,
+  "all_preds_finite": true,
+  "decision": "keep",
+  "notes": "PyTorch MLP+EntityEmb L9 (NVIDIA GeForce RTX 4060 Laptop GPU, params=84367, vram=504.5MB, raw L9 WRMSSE=0.6685 vs E12=0.6828/E08-sum=0.6912); Nested LOFO lambdas=[0.55, 0.5, 0.55, 0.5, 0.55]; clip=[0.75, 1.25]; delta_vs_ref=-0.0213; cold_start_max_ratio=0.8678/0.9175 (PASS<=1.25x); folds=[0.6426, 0.6595, 0.6963, 0.6637, 0.5285]",
+  "satisficing": {
+    "train_time_ok": true,
+    "ram_ok": true,
+    "non_negative_ok": true,
+    "all_passed": true
+  },
+  "oof_path": "models/oof_e13_mlp_l9_reconciled.npy",
+  "raw_oof_path": "models/oof_e13_mlp_l9_raw.npy",
+  "meta_path": "models/e13_mlp_l9_meta.json",
+  "model_files": [
+    "models/e13_mlp_l9_fold_0.pt",
+    "models/e13_mlp_l9_fold_1.pt",
+    "models/e13_mlp_l9_fold_2.pt",
+    "models/e13_mlp_l9_fold_3.pt",
+    "models/e13_mlp_l9_fold_4.pt"
+  ],
+  "l9_wrmsse_e08_sum": 0.691229,
+  "l9_wrmsse_e12_raw": 0.6828,
+  "l9_wrmsse_e13_raw": 0.668462,
+  "l9_fold_wrmsse_e13_raw": [
+    0.669288,
+    0.634308,
+    0.750285,
+    0.706188,
+    0.582244
+  ],
+  "nested_lofo_lambdas_e08": [
+    0.55,
+    0.5,
+    0.55,
+    0.5,
+    0.55
+  ],
+  "clip_bounds": [
+    0.75,
+    1.25
+  ],
+  "best_epochs": [
+    10,
+    16,
+    15,
+    4,
+    3
+  ],
+  "fold_times_sec": [
+    74.4,
+    102.32,
+    95.34,
+    41.94,
+    37.86
+  ],
+  "feature_cols": [
+    "l9_group_id",
+    "store_id",
+    "dept_id",
+    "cat_id",
+    "state_id",
+    "wday",
+    "month",
+    "event_name_1",
+    "event_type_1",
+    "origin_roll_mean_7",
+    "origin_roll_mean_14",
+    "origin_roll_mean_28",
+    "origin_roll_mean_56",
+    "origin_roll_std_28",
+    "origin_trend_7_56",
+    "origin_trend_14_56",
+    "origin_same_wday_mean_4w",
+    "origin_same_wday_ratio",
+    "origin_yoy_lag_364",
+    "h",
+    "wday_sin",
+    "wday_cos",
+    "month_sin",
+    "month_cos",
+    "mday",
+    "is_weekend",
+    "snap_active",
+    "snap_foods",
+    "days_to_next_event",
+    "days_since_prev_event",
+    "active_skus",
+    "mean_price_ratio_vs_origin"
+  ],
+  "reference_wrmsse": 0.6594043459737242,
+  "cold_start_diagnostics": {
+    "recent_weeks_threshold": 8,
+    "max_allowed_ratio": 1.25,
+    "cold_recent_ratio_per_fold": {
+      "0": 0.7495584265780855,
+      "1": 0.6943145903186043,
+      "2": 0.8333028532322413,
+      "3": 0.8678141918851736,
+      "4": 0.7840015645321704
+    },
+    "unseen_in_train_ratio_per_fold": {
+      "0": 0.9175008249161841,
+      "1": 0.8651154337449609,
+      "2": 0.8139282036473707
+    },
+    "max_cold_recent_ratio": 0.8678141918851736,
+    "max_unseen_in_train_ratio": 0.9175008249161841,
+    "cold_start_ok": true
+  },
+  "reproducibility": {
+    "seed": 42,
+    "python_version": "3.12.16",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "packages": {
+      "numpy": "2.5.5",
+      "pandas": "3.1.1",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.18.1",
+      "lightgbm": "4.7.0",
+      "catboost": "1.2.10",
+      "xgboost": "3.5.0",
+      "optuna": "5.1.0",
+      "pandera": "0.37.1"
+    }
+  }
+}

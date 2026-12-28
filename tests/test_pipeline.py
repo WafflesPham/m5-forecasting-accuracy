@@ -39,28 +39,43 @@ from m5_forecasting.features import (
 )
 from m5_forecasting.train import (
     E03_LAG_ROLLING_NAMES,
+    E11_SPEC,
+    E11_TREND_STOCKOUT_NAMES,
+    L9_FEATURE_COLS,
+    SELECTIVE_MONO_COLS,
     E01FeatureBuilder,
     ExperimentRecord,
     M5HierarchyMatrixEvaluator,
     SeasonalNaiveBaseline,
     Stage4FeatureSpec,
     Stage4FeatureStore,
+    _exp_id_slug,
     _extract_fold_splits,
     _normalize_selected_experiments,
     _resolve_stage3_config,
     _try_load_cached_meta,
     apply_causal_release_zero_mask,
+    apply_l9_fold_scaler,
+    build_l9_origin_dataset,
     compute_causal_lag_rolling_2d,
+    compute_causal_trend_stockout_2d,
     compute_in_fold_loo_te,
     compute_price_calendar_snap_2d,
     compute_train_release_mask,
     evaluate_cold_start_bound,
     evaluate_m5_hierarchy_matrix,
+    fit_l9_fold_scaler,
     log_experiment,
+    nested_lofo_l9_reconcile,
     predict_seasonal_naive_matrix,
+    reconcile_l9_to_l12,
     run_e10_oof_blend_and_reconciliation,
+    run_e12_l9_reconciliation,
+    run_e13_mlp_l9_reconciliation,
     run_stage4_suite,
     run_training,
+    run_xgboost_experiment,
+    score_l9_wrmsse,
 )
 
 
@@ -350,22 +365,34 @@ def test_dag_entrypoint_enforces_order_and_stage_gates(
 
 
 def test_ram_profile_config_colab_vs_local() -> None:
-    """Kiểm tra tách ngưỡng Peak RAM giữa Colab (`12288 MB`) và local (`configs/local.yaml`)."""
+    """Kiểm tra ngưỡng Peak RAM: Colab High-RAM (`51200 MB`) và local (`24576 MB`)."""
     colab_cfg = load_config()
     local_cfg = load_config("configs/local.yaml")
+    stage4_cfg = load_config("configs/stage4.yaml")
 
-    assert colab_cfg["satisficing_thresholds"]["max_ram_mb"] == pytest.approx(12288.0)
+    assert colab_cfg["satisficing_thresholds"]["max_ram_mb"] == pytest.approx(51200.0)
     assert local_cfg["satisficing_thresholds"]["max_ram_mb"] == pytest.approx(24576.0)
+    assert stage4_cfg["satisficing_thresholds"]["max_ram_mb"] == pytest.approx(24576.0)
     assert local_cfg["runtime"]["profile"] == "local"
     assert local_cfg["project"]["seed"] == 42
 
-    # Một lần chạy 16 GB RAM: bị chặn ở chuẩn Colab nhưng hợp lệ trên máy cục bộ 32 GB RAM.
-    sample_metrics = {"train_time_sec": 600.0, "peak_ram_mb": 16384.0, "min_pred": 0.0}
-    sat_colab = check_satisficing_metrics(sample_metrics, colab_cfg["satisficing_thresholds"])
-    sat_local = check_satisficing_metrics(sample_metrics, local_cfg["satisficing_thresholds"])
-    assert sat_colab["ram_ok"] is False
-    assert sat_local["ram_ok"] is True
-    assert sat_local["all_passed"] is True
+    # Một lần chạy 30 GB RAM: vượt trần máy cục bộ 32 GB nhưng đạt chuẩn Colab High-RAM 51 GB.
+    high_metrics = {"train_time_sec": 600.0, "peak_ram_mb": 30000.0, "min_pred": 0.0}
+    assert check_satisficing_metrics(high_metrics, colab_cfg["satisficing_thresholds"])[
+        "ram_ok"
+    ] is True
+    assert check_satisficing_metrics(high_metrics, local_cfg["satisficing_thresholds"])[
+        "ram_ok"
+    ] is False
+
+    # Một lần chạy 16 GB RAM: đạt cả hai cấu hình.
+    mid_metrics = {"train_time_sec": 600.0, "peak_ram_mb": 16384.0, "min_pred": 0.0}
+    assert check_satisficing_metrics(mid_metrics, colab_cfg["satisficing_thresholds"])[
+        "all_passed"
+    ] is True
+    assert check_satisficing_metrics(mid_metrics, local_cfg["satisficing_thresholds"])[
+        "all_passed"
+    ] is True
 
 
 def test_vectorized_wrmsse_matrix_matches_evaluate_m5_hierarchy_exact() -> None:
@@ -1433,8 +1460,39 @@ def test_stage4_end_to_end_e02_to_e10_smoke_and_nested_lofo_blend(tmp_path: Path
     prep = prepare_dataset(paths=paths, config=cfg)
     assert prep["n_folds"] == 3
 
-    summary = run_stage4_suite(config=cfg, paths=paths)
+    # Tạo baseline E01 hợp lệ (Mục 13: Stage 4 bắt buộc có baseline E01 trước khi so sánh).
+    import json as _json
+
+    from m5_forecasting import train as train_mod
+
+    paths.models_dir.mkdir(parents=True, exist_ok=True)
+    n_series_s4 = len(pd.read_csv(paths.raw_data_dir / "sales_train_validation.csv"))
+    e01_oof_p = paths.models_dir / "oof_e01_lightgbm_tweedie.npy"
+    np.save(e01_oof_p, np.full((3, n_series_s4, 7), 1.0, dtype=np.float32))
+    (paths.models_dir / "e01_lightgbm_tweedie_meta.json").write_text(
+        _json.dumps(
+            {
+                "exp_id": "E01",
+                "model_name": "lightgbm_tweedie",
+                "val_wrmsse_mean": 1.50,
+                "val_wrmsse_std": 0.0,
+                "fold_wrmsse": [1.50, 1.50, 1.50],
+                "metric_version": train_mod.WRMSSE_METRIC_VERSION,
+                "structural_zero_version": "disabled",
+                "cv_protocol_version": train_mod.TEMPORAL_CV_PROTOCOL_VERSION,
+                "oof_path": e01_oof_p.name,
+                "oof_sha256": train_mod.compute_file_sha256(e01_oof_p),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from tests.test_audit_02_fixes import _stamp_v4_mock_context_fingerprints
+
+    _stamp_v4_mock_context_fingerprints(paths, cfg, sync_e01_scores=True)
+
     expected_ids = ["E02", "E03", "E04", "E05", "E06a", "E06b", "E07", "E08", "E09", "E10"]
+    summary = run_stage4_suite(config=cfg, paths=paths, experiments=expected_ids)
     assert list(summary["experiments"].keys()) == expected_ids
 
     exp_df = pd.read_csv(paths.reports_dir / "experiments.csv")
@@ -1479,7 +1537,7 @@ def test_stage4_end_to_end_e02_to_e10_smoke_and_nested_lofo_blend(tmp_path: Path
         assert all(w >= 0.0 for w in w_fold)
 
     # Gọi lại không có `force=True` phải tải cache sạch và giữ nguyên `experiments.csv`.
-    summary_cached = run_stage4_suite(config=cfg, paths=paths)
+    summary_cached = run_stage4_suite(config=cfg, paths=paths, experiments=expected_ids)
     assert summary_cached["experiments"]["E10"]["val_wrmsse_mean"] == pytest.approx(
         e10_meta["val_wrmsse_mean"]
     )
@@ -1749,12 +1807,16 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
     """Kiểm tra chuẩn hóa `--experiments`, nạp cache di động và báo lỗi thiếu OOF cho E10."""
     import json
 
-    # 1. Mở rộng bí danh `E06`, không phân biệt hoa/thường và báo lỗi mã không hợp lệ hoặc rỗng.
+    # 1. Mở rộng bí danh `E06`/`E11DIR`, không phân biệt hoa/thường và báo lỗi mã lạ hoặc rỗng.
     assert _normalize_selected_experiments(["e06", "E10"], ("E06a", "E06b")) == {
         "E06a",
         "E06b",
         "E10",
     }
+    assert _normalize_selected_experiments(
+        ["e11", "e11dir", "E11-DIR", "e12", "E13"], ("E06a", "E06b")
+    ) == {"E11", "E11-DIR", "E12", "E13"}
+    assert _exp_id_slug("E11-DIR") == "e11dir"
     with pytest.raises(ValueError, match="Unknown Stage 4 experiment ID"):
         _normalize_selected_experiments(["E99"], ("E06a", "E06b"))
     with pytest.raises(ValueError, match="At least one valid Stage 4 experiment ID"):
@@ -1765,7 +1827,11 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
     # 2. `_try_load_cached_meta` nạp được cả đường dẫn POSIX cũ, đường dẫn Windows tuyệt đối
     #    (giả lập chạy trên Linux/Colab) và đường dẫn tương đối `models/...`, đồng thời phân giải
     #    đủ `model_files`, `optuna_study_path`, `fallback_oof_path`.
-    from m5_forecasting.train import _extract_portable_basename, _prepare_portable_meta_payload
+    from m5_forecasting.train import (
+        WRMSSE_METRIC_VERSION,
+        _extract_portable_basename,
+        _prepare_portable_meta_payload,
+    )
 
     assert (
         _extract_portable_basename(
@@ -1782,10 +1848,12 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
     models_dir.mkdir(parents=True)
     oof_file = models_dir / "oof_e02_lightgbm_tweedie.npy"
     fb_file = models_dir / "oof_e00_seasonal_naive_28.npy"
+    raw_file = models_dir / "oof_e12_l9_raw.npy"
     model_file = models_dir / "e02_lgbm_fold_0.txt"
     study_file = models_dir / "e09_optuna_study.json"
     np.save(oof_file, np.zeros((2, 3, 4), dtype=np.float32))
     np.save(fb_file, np.zeros((2, 3, 4), dtype=np.float32))
+    np.save(raw_file, np.zeros((2, 2, 4), dtype=np.float32))
     model_file.write_text("dummy_model", encoding="utf-8")
     study_file.write_text("{}", encoding="utf-8")
 
@@ -1797,6 +1865,7 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
             "decision": "keep",
             "oof_path": str(oof_file),
             "fallback_oof_path": str(fb_file),
+            "raw_oof_path": str(raw_file),
             "optuna_study_path": str(study_file),
             "model_files": [str(model_file)],
             "meta_path": str(models_dir / "e02_lightgbm_tweedie_meta.json"),
@@ -1804,24 +1873,28 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
         project_dir,
     )
     assert portable_payload["oof_path"] == "models/oof_e02_lightgbm_tweedie.npy"
+    assert portable_payload["raw_oof_path"] == "models/oof_e12_l9_raw.npy"
     assert portable_payload["model_files"] == ["models/e02_lgbm_fold_0.txt"]
     assert portable_payload["optuna_study_path"] == "models/e09_optuna_study.json"
     assert "\\" not in portable_payload["oof_path"]
 
     meta_file = models_dir / "e02_lightgbm_tweedie_meta.json"
-    for stored_oof, stored_model, stored_study in (
+    for stored_oof, stored_raw, stored_model, stored_study in (
         (
             "/nonexistent/old/path/oof_e02_lightgbm_tweedie.npy",
+            "/nonexistent/old/path/oof_e12_l9_raw.npy",
             "/nonexistent/old/path/e02_lgbm_fold_0.txt",
             "/nonexistent/old/path/e09_optuna_study.json",
         ),
         (
             r"D:\private\win\models\oof_e02_lightgbm_tweedie.npy",
+            r"D:\private\win\models\oof_e12_l9_raw.npy",
             r"D:\private\win\models\e02_lgbm_fold_0.txt",
             r"D:\private\win\models\e09_optuna_study.json",
         ),
         (
             "models/oof_e02_lightgbm_tweedie.npy",
+            "models/oof_e12_l9_raw.npy",
             "models/e02_lgbm_fold_0.txt",
             "models/e09_optuna_study.json",
         ),
@@ -1832,8 +1905,10 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
                     "exp_id": "E02",
                     "val_wrmsse_mean": 0.8,
                     "decision": "keep",
+                    "metric_version": WRMSSE_METRIC_VERSION,
                     "oof_path": stored_oof,
                     "fallback_oof_path": r"D:\private\win\models\oof_e00_seasonal_naive_28.npy",
+                    "raw_oof_path": stored_raw,
                     "optuna_study_path": stored_study,
                     "model_files": [stored_model],
                 }
@@ -1844,6 +1919,7 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
         assert loaded is not None
         assert Path(loaded["oof_path"]) == oof_file
         assert Path(loaded["fallback_oof_path"]) == fb_file
+        assert Path(loaded["raw_oof_path"]) == raw_file
         assert Path(loaded["optuna_study_path"]) == study_file
         assert [Path(p) for p in loaded["model_files"]] == [model_file]
 
@@ -1871,12 +1947,13 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
             "snap_WI": np.zeros(n_days, dtype=int),
         }
     ).to_csv(raw_dir / "calendar.csv", index=False)
+    n_wks = (n_days + 6) // 7
     pd.DataFrame(
         {
-            "store_id": ["CA_1"],
-            "item_id": ["ITEM_1"],
-            "wm_yr_wk": [11501],
-            "sell_price": [2.0],
+            "store_id": ["CA_1"] * n_wks,
+            "item_id": ["ITEM_1"] * n_wks,
+            "wm_yr_wk": [11501 + i for i in range(n_wks)],
+            "sell_price": [2.0] * n_wks,
         }
     ).to_csv(raw_dir / "sell_prices.csv", index=False)
     pd.DataFrame(
@@ -1901,6 +1978,33 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
         "cv": {"n_splits": 2, "horizon": 5, "embargo_days": 0, "mode": "expanding"},
     }
     prepare_dataset(paths=e10_paths, config=e10_cfg)
+    import json as _json
+
+    from m5_forecasting import train as train_mod
+
+    e10_paths.models_dir.mkdir(parents=True, exist_ok=True)
+    e01_e10_oof = e10_paths.models_dir / "oof_e01_lightgbm_tweedie.npy"
+    np.save(e01_e10_oof, np.full((2, 1, 5), 1.0, dtype=np.float32))
+    (e10_paths.models_dir / "e01_lightgbm_tweedie_meta.json").write_text(
+        _json.dumps(
+            {
+                "exp_id": "E01",
+                "model_name": "lightgbm_tweedie",
+                "val_wrmsse_mean": 1.20,
+                "val_wrmsse_std": 0.0,
+                "fold_wrmsse": [1.20, 1.20],
+                "metric_version": train_mod.WRMSSE_METRIC_VERSION,
+                "structural_zero_version": "disabled",
+                "cv_protocol_version": train_mod.TEMPORAL_CV_PROTOCOL_VERSION,
+                "oof_path": e01_e10_oof.name,
+                "oof_sha256": train_mod.compute_file_sha256(e01_e10_oof),
+            }
+        ),
+        encoding="utf-8",
+    )
+    from tests.test_audit_02_fixes import _stamp_v4_mock_context_fingerprints
+
+    _stamp_v4_mock_context_fingerprints(e10_paths, e10_cfg, sync_e01_scores=True)
     with pytest.raises(FileNotFoundError, match="Cannot run E10 OOF blend"):
         run_stage4_suite(config=e10_cfg, paths=e10_paths, experiments=["E10"])
 
@@ -2164,7 +2268,7 @@ def test_gitattributes_protects_lgbm_model_lf_and_loads_cleanly() -> None:
 
 
 def test_tv2_rubric_artifacts_experiments_and_team_docs_consistent() -> None:
-    """Bảo đảm các sản phẩm TV2 (`E00..E10`, OOF, figures, folds, Sanity Checks, docs) đồng bộ."""
+    """Bảo đảm các sản phẩm TV2 (`E00..E13`, OOF, figures, folds, Sanity Checks, docs) đồng bộ."""
     import csv
     import json
 
@@ -2193,6 +2297,10 @@ def test_tv2_rubric_artifacts_experiments_and_team_docs_consistent() -> None:
         "E08",
         "E09",
         "E10",
+        "E11",
+        "E11-DIR",
+        "E12",
+        "E13",
     )
     row_by_id = {row["exp_id"]: row for row in rows}
     missing_core = [eid for eid in core_tv2_ids if eid not in row_by_id]
@@ -2231,21 +2339,31 @@ def test_tv2_rubric_artifacts_experiments_and_team_docs_consistent() -> None:
         oof_paths_to_check.append(oof_path)
 
         model_files = list(meta.get("model_files") or [])
-        if eid not in ("E00", "E10"):
+        if eid not in ("E00", "E10", "E12"):
             assert len(model_files) == 5, f"Expected 5 fold models for {eid}, got {model_files}"
         for mf in model_files:
             mf_str = str(mf)
             assert "\\" not in mf_str and ":" not in mf_str, f"Non-portable model path: {mf_str}"
             assert (repo_root / mf_str).is_file(), f"Missing model file: {mf_str}"
 
-    # Xác thực định dạng, kích thước chuẩn `(5, 30490, 28)` và tính hợp lệ của cả 13 mảng OOF.
+        if eid in ("E12", "E13"):
+            raw_rel = str(meta["raw_oof_path"])
+            assert "\\" not in raw_rel and ":" not in raw_rel, f"Non-portable raw_oof: {raw_rel}"
+            raw_path = repo_root / raw_rel
+            assert raw_path.is_file(), f"Missing raw L9 OOF file: {raw_rel}"
+            raw_arr = np.load(raw_path, mmap_mode="r")
+            assert raw_arr.shape == (5, 70, 28), f"Unexpected raw L9 shape: {raw_arr.shape}"
+            assert np.isfinite(raw_arr).all(), f"Non-finite values in {raw_path.name}"
+            assert float(raw_arr.min()) >= 0.0, f"Negative predictions in {raw_path.name}"
+
+    # Xác thực định dạng, kích thước chuẩn `(5, 30490, 28)` và tính hợp lệ của cả 17 mảng OOF.
     for oof_p in oof_paths_to_check:
         arr = np.load(oof_p, mmap_mode="r")
         assert arr.shape == (5, 30490, 28), f"Unexpected OOF shape for {oof_p.name}: {arr.shape}"
         assert np.isfinite(arr).all(), f"Non-finite values in {oof_p.name}"
         assert float(arr.min()) >= 0.0, f"Negative predictions in {oof_p.name}"
 
-    # Xác thực đủ 8 biểu đồ GĐ 3–4 với chữ ký PNG hợp lệ.
+    # Xác thực đủ 9 biểu đồ GĐ 3–4 với chữ ký PNG hợp lệ.
     png_magic = b"\x89PNG\r\n\x1a\n"
     for fig_name in STAGE3_4_FIGURE_NAMES:
         fig_path = repo_root / "reports" / "figures" / fig_name
@@ -2330,12 +2448,13 @@ def test_stage4_subset_rejects_missing_prerequisite_feature_specs(tmp_path: Path
             "snap_WI": np.zeros(n_days, dtype=int),
         }
     ).to_csv(raw_dir / "calendar.csv", index=False)
+    n_wks = (n_days + 6) // 7
     pd.DataFrame(
         {
-            "store_id": ["CA_1"],
-            "item_id": ["ITEM_1"],
-            "wm_yr_wk": [11501],
-            "sell_price": [2.0],
+            "store_id": ["CA_1"] * n_wks,
+            "item_id": ["ITEM_1"] * n_wks,
+            "wm_yr_wk": [11501 + i for i in range(n_wks)],
+            "sell_price": [2.0] * n_wks,
         }
     ).to_csv(raw_dir / "sell_prices.csv", index=False)
     pd.DataFrame(
@@ -2361,6 +2480,34 @@ def test_stage4_subset_rejects_missing_prerequisite_feature_specs(tmp_path: Path
         "cv": {"n_splits": 2, "horizon": 5, "embargo_days": 0, "mode": "expanding"},
     }
     prepare_dataset(paths=proj_paths, config=cfg)
+    import json as _json
+
+    from m5_forecasting import train as train_mod
+
+    proj_paths.models_dir.mkdir(parents=True, exist_ok=True)
+    e01_pre_oof = proj_paths.models_dir / "oof_e01_lightgbm_tweedie.npy"
+    np.save(e01_pre_oof, np.full((2, 1, 5), 1.0, dtype=np.float32))
+    (proj_paths.models_dir / "e01_lightgbm_tweedie_meta.json").write_text(
+        _json.dumps(
+            {
+                "exp_id": "E01",
+                "model_name": "lightgbm_tweedie",
+                "val_wrmsse_mean": 1.20,
+                "val_wrmsse_std": 0.0,
+                "fold_wrmsse": [1.20, 1.20],
+                "metric_version": train_mod.WRMSSE_METRIC_VERSION,
+                "structural_zero_version": "disabled",
+                "cv_protocol_version": train_mod.TEMPORAL_CV_PROTOCOL_VERSION,
+                "oof_path": e01_pre_oof.name,
+                "oof_sha256": train_mod.compute_file_sha256(e01_pre_oof),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from tests.test_audit_02_fixes import _stamp_v4_mock_context_fingerprints
+
+    _stamp_v4_mock_context_fingerprints(proj_paths, cfg, sync_e01_scores=True)
 
     with pytest.raises(FileNotFoundError, match=r"Cannot run E05.*prerequisite"):
         run_stage4_suite(config=cfg, paths=proj_paths, experiments=["E05"])
@@ -2369,18 +2516,18 @@ def test_stage4_subset_rejects_missing_prerequisite_feature_specs(tmp_path: Path
         run_stage4_suite(config=cfg, paths=proj_paths, experiments=["E08"])
 
 
-def test_generate_stage3_4_figures_reproduces_all_8_pngs_and_cli_mode(
+def test_generate_stage3_4_figures_reproduces_all_9_pngs_and_cli_mode(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Xác minh tái tạo sạch cả 8 biểu đồ GĐ 3–4 từ mã nguồn và định tuyến `--mode figures`."""
+    """Xác minh tái tạo sạch cả 9 biểu đồ GĐ 3–4 từ mã nguồn và định tuyến `--mode figures`."""
     from m5_forecasting import train as train_mod
     from m5_forecasting.train import STAGE3_4_FIGURE_NAMES, generate_stage3_4_figures
 
     repo_paths = M5Paths.from_root(Path(__file__).resolve().parent.parent)
     out_dir = tmp_path / "regen_figures"
     generated = generate_stage3_4_figures(paths=repo_paths, output_dir=out_dir, dpi=120)
-    assert len(generated) == len(STAGE3_4_FIGURE_NAMES) == 8
+    assert len(generated) == len(STAGE3_4_FIGURE_NAMES) == 9
 
     png_magic = b"\x89PNG\r\n\x1a\n"
     for fname in STAGE3_4_FIGURE_NAMES:
@@ -2407,4 +2554,505 @@ def test_generate_stage3_4_figures_reproduces_all_8_pngs_and_cli_mode(
     monkeypatch.setattr(train_mod, "generate_stage3_4_figures", _fake_gen)
     assert train_mod.main(["--mode", "figures"]) == 0
     assert isinstance(called["paths"], M5Paths)
+
+
+def test_stage4_e11_to_e13_features_reconcile_and_dl_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm tra nhân quả E11, lịch đầy đủ, E12 L9, LOFO sạch rò rỉ, scaler & guard E13 torch."""
+    import json
+    import sys
+
+    import lightgbm as lgb
+
+    rng = np.random.default_rng(7)
+    n_series, n_days, horizon = 6, 90, 5
+    dates = pd.date_range("2015-01-01", periods=n_days + 10, freq="D")
+    ev_names: list[str | None] = [None] * len(dates)
+    ev_types: list[str | None] = [None] * len(dates)
+    # Đặt 1 sự kiện ngoài phạm vi `day_cols` (`d_95`, chỉ số 94) để kiểm chứng full calendar.
+    ev_names[94] = "FutureEvent"
+    ev_types[94] = "Cultural"
+    cal_df = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "wm_yr_wk": 11501 + (np.arange(len(dates)) // 7),
+            "wday": (np.arange(len(dates)) % 7) + 1,
+            "month": dates.month,
+            "year": dates.year,
+            "d": [f"d_{i + 1}" for i in range(len(dates))],
+            "event_name_1": ev_names,
+            "event_type_1": ev_types,
+            "event_name_2": [None] * len(dates),
+            "event_type_2": [None] * len(dates),
+            "snap_CA": (np.arange(len(dates)) % 10 == 0).astype(int),
+            "snap_TX": (np.arange(len(dates)) % 10 == 1).astype(int),
+            "snap_WI": (np.arange(len(dates)) % 10 == 2).astype(int),
+        }
+    )
+    sales_df = pd.DataFrame(
+        {
+            "id": [f"I{i}_S{i % 2}" for i in range(n_series)],
+            "item_id": [f"I{i}" for i in range(n_series)],
+            "dept_id": ["FOODS_1", "FOODS_1", "FOODS_2", "HOBBIES_1", "HOBBIES_1", "HOUSEHOLD_1"],
+            "cat_id": ["FOODS", "FOODS", "FOODS", "HOBBIES", "HOBBIES", "HOUSEHOLD"],
+            "store_id": ["CA_1", "TX_1", "CA_1", "TX_1", "WI_1", "WI_1"],
+            "state_id": ["CA", "TX", "CA", "TX", "WI", "WI"],
+        }
+    )
+    day_cols = [f"d_{i + 1}" for i in range(n_days)]
+    sales_mat = rng.poisson(lam=3.0, size=(n_series, n_days)).astype(np.float32)
+    price_mat = rng.uniform(1.5, 5.0, size=(n_series, n_days)).astype(np.float32)
+
+    # 1. Tính bất biến nhân quả của `compute_causal_trend_stockout_2d` và chặn `min_lag < 28`.
+    cutoff = 50
+    lag_a = compute_causal_lag_rolling_2d(sales_mat, min_lag=28)
+    ts_a = compute_causal_trend_stockout_2d(sales_mat, lag_a, min_lag=28)
+    sales_mut = sales_mat.copy()
+    sales_mut[:, cutoff:] = 999.0
+    lag_b = compute_causal_lag_rolling_2d(sales_mut, min_lag=28)
+    ts_b = compute_causal_trend_stockout_2d(sales_mut, lag_b, min_lag=28)
+    assert set(ts_a.keys()) == set(E11_TREND_STOCKOUT_NAMES)
+    for fname in E11_TREND_STOCKOUT_NAMES:
+        np.testing.assert_array_equal(ts_a[fname][:, : cutoff + 28], ts_b[fname][:, : cutoff + 28])
+    with pytest.raises(ValueError, match="min_lag"):
+        compute_causal_trend_stockout_2d(sales_mat, lag_a, min_lag=27)
+    assert len(E11_SPEC.feature_names()) == 41
+    assert len(SELECTIVE_MONO_COLS) == 3
+
+    # 2. `use_full_calendar_events=True` nhìn thấy sự kiện công khai tại `d_95` cách `d_90` đúng 5d.
+    ps_local = compute_price_calendar_snap_2d(
+        sales_df, cal_df, price_mat, day_cols, use_full_calendar_events=False
+    )
+    ps_full = compute_price_calendar_snap_2d(
+        sales_df, cal_df, price_mat, day_cols, use_full_calendar_events=True
+    )
+    assert float(ps_local["day_1d"]["days_to_next_event"][-1]) == pytest.approx(30.0)
+    assert float(ps_full["day_1d"]["days_to_next_event"][-1]) == pytest.approx(5.0)
+
+    # 3. Synthetic `run_e12_l9_reconciliation` (lưu `.txt` LF sạch) + kiểm tra `raw_oof_path`.
+    fold_splits = [
+        {
+            "fold": 0,
+            "train_idx": np.arange(0, 75),
+            "val_idx": np.arange(75, 80),
+            "val_days": [f"d_{d}" for d in range(76, 81)],
+        },
+        {
+            "fold": 1,
+            "train_idx": np.arange(0, 80),
+            "val_idx": np.arange(80, 85),
+            "val_days": [f"d_{d}" for d in range(81, 86)],
+        },
+        {
+            "fold": 2,
+            "train_idx": np.arange(0, 85),
+            "val_idx": np.arange(85, 90),
+            "val_days": [f"d_{d}" for d in range(86, 91)],
+        },
+    ]
+    evaluator = M5HierarchyMatrixEvaluator(sales_df)
+    base_oof = np.stack(
+        [np.maximum(sales_mat[:, sp["val_idx"]] + 0.5, 0.0) for sp in fold_splits]
+    ).astype(np.float32)
+    cfg = {
+        "project": {"seed": 42},
+        "cv": {"weight_window_days": horizon},
+        "satisficing_thresholds": {"max_train_time_sec": 2700, "max_ram_mb": 24576, "min_pred": 0},
+        "stage4": {
+            "e11_e13": {
+                "l9_dataset": {"stride": 2, "min_origin": 365, "clip_bounds": [0.75, 1.25]},
+                "l9_lgbm": {
+                    "n_estimators": 10,
+                    "early_stopping_rounds": 5,
+                    "num_leaves": 7,
+                    "min_child_samples": 2,
+                    "n_jobs": 1,
+                },
+            }
+        },
+    }
+    e12_paths = M5Paths.from_root(tmp_path / "e12_synth")
+    e12_res = run_e12_l9_reconciliation(
+        base_oof=base_oof,
+        sales_val_df=sales_df,
+        calendar_df=cal_df,
+        sales_mat=sales_mat,
+        price_mat=price_mat,
+        day_cols=day_cols,
+        evaluator=evaluator,
+        fold_splits=fold_splits,
+        cfg=cfg,
+        paths=e12_paths,
+        reference_wrmsse=1.0,
+        save_models=True,
+        log_to_csv=False,
+    )
+    ds = build_l9_origin_dataset(
+        sales_df, cal_df, sales_mat, price_mat, day_cols, fold_splits, stride=2, min_origin=365
+    )
+    n_groups = len(ds["l9_meta"])
+    assert ds["feature_cols"] == list(L9_FEATURE_COLS)
+    raw_oof = np.load(e12_res["raw_oof_path"])
+    rec_oof = np.load(e12_res["oof_path"])
+    assert raw_oof.shape == (3, n_groups, horizon)
+    assert rec_oof.shape == (3, n_series, horizon)
+    assert np.isfinite(raw_oof).all() and float(raw_oof.min()) >= 0.0
+    assert np.isfinite(rec_oof).all() and float(rec_oof.min()) >= 0.0
+    l9_sc = score_l9_wrmsse(raw_oof.astype(np.float64), ds["sales_l9"], ds)
+    assert l9_sc.shape == (3,) and np.isfinite(l9_sc).all()
+    meta_disk = json.loads(Path(e12_res["meta_path"]).read_text("utf-8"))
+    assert meta_disk["raw_oof_path"] == "models/oof_e12_l9_raw.npy"
+    assert len(e12_res["model_files"]) == 3
+    for mf_str in e12_res["model_files"]:
+        mf_p = Path(mf_str)
+        assert b"\r" not in mf_p.read_bytes()
+        assert lgb.Booster(model_file=str(mf_p)).num_trees() > 0
+
+    # 4. Strict Nested LOFO non-leakage trên `nested_lofo_l9_reconcile` (fold 2 bất biến 0.0).
+    l9_synth = np.maximum(raw_oof.astype(np.float64) * 1.15, 0.0)
+    rec1, lams1 = nested_lofo_l9_reconcile(
+        base_oof.astype(np.float64),
+        l9_synth,
+        ds["group_codes"],
+        sales_mat=sales_mat,
+        price_mat=price_mat,
+        evaluator=evaluator,
+        fold_splits=fold_splits,
+    )
+    sales_mut_f2 = sales_mat.copy()
+    sales_mut_f2[:, 85:90] = 500.0
+    rec2, lams2 = nested_lofo_l9_reconcile(
+        base_oof.astype(np.float64),
+        l9_synth,
+        ds["group_codes"],
+        sales_mat=sales_mut_f2,
+        price_mat=price_mat,
+        evaluator=evaluator,
+        fold_splits=fold_splits,
+    )
+    assert lams1[2] == lams2[2]
+    assert float(np.max(np.abs(rec1[2] - rec2[2]))) == pytest.approx(0.0, abs=1e-12)
+    rec_direct = reconcile_l9_to_l12(base_oof, l9_synth, ds["group_codes"], lam=0.5)
+    assert rec_direct.shape == base_oof.shape and float(rec_direct.min()) >= 0.0
+
+    # 5. `fit_l9_fold_scaler` / `apply_l9_fold_scaler`: median train + an toàn cột hằng.
+    x_tr = np.array([[1.0, 5.0], [3.0, 5.0], [np.nan, 5.0]], dtype=np.float32)
+    x_va = np.array([[np.nan, 5.0], [2.0, 5.0]], dtype=np.float32)
+    med, mean, std = fit_l9_fold_scaler(x_tr)
+    assert float(med[0]) == pytest.approx(2.0)
+    assert float(std[1]) == pytest.approx(1.0)
+    x_va_sc = apply_l9_fold_scaler(x_va, med, mean, std)
+    assert x_va_sc.dtype == np.float32
+    assert np.isfinite(x_va_sc).all()
+    assert float(x_va_sc[0, 0]) == pytest.approx(float(x_va_sc[1, 0]))
+
+    # 6. `run_e13_mlp_l9_reconciliation` phải ném ImportError nhắc `torch` khi thiếu PyTorch.
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "torch.nn", None)
+    with pytest.raises(ImportError, match="torch"):
+        run_e13_mlp_l9_reconciliation(
+            base_oof=base_oof,
+            sales_val_df=sales_df,
+            calendar_df=cal_df,
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            day_cols=day_cols,
+            evaluator=evaluator,
+            fold_splits=fold_splits,
+            cfg=cfg,
+            paths=M5Paths.from_root(tmp_path / "e13_no_torch"),
+            reference_wrmsse=1.0,
+            log_to_csv=False,
+        )
+
+
+def test_run_xgboost_experiment_e11_metadata_and_notes(tmp_path: Path) -> None:
+    """Đảm bảo rerun `E11`/`E11-DIR` ghi đúng notes, cold_start/dir_diagnostics và cắt `.ubj`."""
+    import json
+
+    import xgboost as xgb
+
+    rng = np.random.default_rng(11)
+    n_series, n_days, horizon = 6, 70, 5
+    dates = pd.date_range("2015-01-01", periods=n_days + 7, freq="D")
+    cal_df = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "wm_yr_wk": 11501 + (np.arange(len(dates)) // 7),
+            "wday": (np.arange(len(dates)) % 7) + 1,
+            "month": dates.month,
+            "year": dates.year,
+            "d": [f"d_{i + 1}" for i in range(len(dates))],
+            "event_name_1": [None] * len(dates),
+            "event_type_1": [None] * len(dates),
+            "event_name_2": [None] * len(dates),
+            "event_type_2": [None] * len(dates),
+            "snap_CA": (np.arange(len(dates)) % 10 == 0).astype(int),
+            "snap_TX": (np.arange(len(dates)) % 10 == 1).astype(int),
+            "snap_WI": (np.arange(len(dates)) % 10 == 2).astype(int),
+        }
+    )
+    sales_df = pd.DataFrame(
+        {
+            "id": [f"I{i}_S{i % 2}" for i in range(n_series)],
+            "item_id": [f"I{i}" for i in range(n_series)],
+            "dept_id": ["FOODS_1", "FOODS_1", "FOODS_2", "HOBBIES_1", "HOBBIES_1", "HOUSEHOLD_1"],
+            "cat_id": ["FOODS", "FOODS", "FOODS", "HOBBIES", "HOBBIES", "HOUSEHOLD"],
+            "store_id": ["CA_1", "TX_1", "CA_1", "TX_1", "WI_1", "WI_1"],
+            "state_id": ["CA", "TX", "CA", "TX", "WI", "WI"],
+        }
+    )
+    day_cols = [f"d_{i + 1}" for i in range(n_days)]
+    sales_mat = rng.poisson(lam=2.5, size=(n_series, n_days)).astype(np.float32)
+    price_mat = rng.uniform(1.5, 5.0, size=(n_series, n_days)).astype(np.float32)
+    price_mat[0, :55] = np.nan  # 1 chuỗi cold-start ngắn để kiểm tra cold_start_diagnostics.
+    sales_mat[0, :55] = 0.0
+
+    store = Stage4FeatureStore(sales_df, cal_df, sales_mat, price_mat, day_cols)
+    evaluator = M5HierarchyMatrixEvaluator(sales_df)
+    fold_splits = [
+        {
+            "fold": 0,
+            "train_idx": np.arange(0, 60),
+            "val_idx": np.arange(60, 65),
+            "val_days": [f"d_{d}" for d in range(61, 66)],
+        },
+        {
+            "fold": 1,
+            "train_idx": np.arange(0, 65),
+            "val_idx": np.arange(65, 70),
+            "val_days": [f"d_{d}" for d in range(66, 71)],
+        },
+    ]
+    baseline_oof = np.stack(
+        [np.maximum(sales_mat[:, sp["val_idx"]] + 0.5, 0.0) for sp in fold_splits]
+    ).astype(np.float32)
+    base_cfg = {
+        "project": {"seed": 42},
+        "cv": {"weight_window_days": horizon},
+        "satisficing_thresholds": {"max_train_time_sec": 2700, "max_ram_mb": 24576, "min_pred": 0},
+        "stage4": {
+            "xgboost": {
+                "n_estimators": 8,
+                "early_stopping_rounds": 4,
+                "max_depth": 3,
+                "min_child_weight": 1.0,
+                "prefer_gpu": False,
+                "chunk_rows": 1000,
+            }
+        },
+    }
+    paths = M5Paths.from_root(tmp_path / "xgb_e11")
+
+    res_e11 = run_xgboost_experiment(
+        exp_id="E11",
+        hypothesis="Synthetic E11 parity check",
+        spec=E11_SPEC,
+        objective_name="tweedie",
+        tweedie_power=1.1,
+        store=store,
+        evaluator=evaluator,
+        fold_splits=fold_splits,
+        cfg=base_cfg,
+        paths=paths,
+        reference_wrmsse=1.0,
+        save_models=True,
+        log_to_csv=False,
+        model_name="xgboost_trend",
+        baseline_oof=baseline_oof,
+    )
+    meta_e11 = json.loads(Path(res_e11["meta_path"]).read_text(encoding="utf-8"))
+    assert "OOF retained for E10 diversity" not in meta_e11["notes"]
+    assert "cold_start_max_ratio=" in meta_e11["notes"]
+    assert "cold_start_diagnostics" in meta_e11
+    oof_e11 = np.load(res_e11["oof_path"])
+    assert np.isfinite(oof_e11).all() and float(oof_e11.min()) >= 0.0
+
+    fnames = store.feature_names_for_spec(E11_SPEC)
+    mono_vec = tuple(-1 if name in SELECTIVE_MONO_COLS else 0 for name in fnames)
+    dir_cfg = {
+        **base_cfg,
+        "stage4": {"xgboost": {**base_cfg["stage4"]["xgboost"], "monotone_constraints": mono_vec}},
+    }
+    dir_diag = {
+        "dir_all5_pass_rate": 0.9617,
+        "dir_all5_total_ratio": 1.1403,
+        "dir_sel3_total_ratio": 1.1607,
+        "keep_monotone": False,
+    }
+    res_dir = run_xgboost_experiment(
+        exp_id="E11-DIR",
+        hypothesis="Synthetic E11-DIR parity check",
+        spec=E11_SPEC,
+        objective_name="tweedie",
+        tweedie_power=1.1,
+        store=store,
+        evaluator=evaluator,
+        fold_splits=fold_splits,
+        cfg=dir_cfg,
+        paths=paths,
+        reference_wrmsse=float(res_e11["val_wrmsse_mean"]),
+        save_models=True,
+        log_to_csv=False,
+        model_name="xgboost_mono",
+        baseline_oof=baseline_oof,
+        dir_diagnostics=dir_diag,
+    )
+    meta_dir = json.loads(Path(res_dir["meta_path"]).read_text(encoding="utf-8"))
+    assert "OOF retained for E10 diversity" not in meta_dir["notes"]
+    assert "monotone (-1 on 3 rel price cols" in meta_dir["notes"]
+    assert "DIR_pass=96.17%" in meta_dir["notes"]
+    assert meta_dir["dir_diagnostics"]["keep_monotone"] is False
+    assert "cold_start_diagnostics" in meta_dir
+    for f_pos, mf_rel in enumerate(meta_dir["model_files"]):
+        bst = xgb.Booster()
+        bst.load_model(str(paths.root / mf_rel))
+        best_it = int(meta_dir["fold_best_iterations"][f_pos])
+        assert bst.num_boosted_rounds() == best_it
+        assert bst.attr("best_iteration") == str(best_it - 1)
+
+
+def test_e12_e13_inner_val_non_leakage_and_saved_artifacts_integrity() -> None:
+    """Kiểm tra `inner_val` E12/E13 nằm gọn trong `train_idx` và toàn vẹn artifact `models/`."""
+    import json
+    import zipfile
+
+    import xgboost as xgb
+
+    # 1. `build_l9_origin_dataset`: mọi ngày đích của `inner_val` đều <= `max(train_idx)`.
+    rng = np.random.default_rng(19)
+    n_series, n_days, horizon = 4, 80, 5
+    dates = pd.date_range("2015-01-01", periods=n_days, freq="D")
+    cal_df = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "wm_yr_wk": 11501 + (np.arange(n_days) // 7),
+            "wday": (np.arange(n_days) % 7) + 1,
+            "month": dates.month,
+            "year": dates.year,
+            "d": [f"d_{i + 1}" for i in range(n_days)],
+            "event_name_1": [None] * n_days,
+            "event_type_1": [None] * n_days,
+            "event_name_2": [None] * n_days,
+            "event_type_2": [None] * n_days,
+            "snap_CA": np.zeros(n_days, dtype=int),
+            "snap_TX": np.zeros(n_days, dtype=int),
+            "snap_WI": np.zeros(n_days, dtype=int),
+        }
+    )
+    sales_df = pd.DataFrame(
+        {
+            "id": [f"I{i}_CA_1" for i in range(n_series)],
+            "item_id": [f"I{i}" for i in range(n_series)],
+            "dept_id": ["FOODS_1", "FOODS_1", "HOBBIES_1", "HOUSEHOLD_1"],
+            "cat_id": ["FOODS", "FOODS", "HOBBIES", "HOUSEHOLD"],
+            "store_id": ["CA_1"] * n_series,
+            "state_id": ["CA"] * n_series,
+        }
+    )
+    day_cols = [f"d_{i + 1}" for i in range(n_days)]
+    sales_mat = rng.poisson(lam=3.0, size=(n_series, n_days)).astype(np.float32)
+    price_mat = np.full((n_series, n_days), 2.5, dtype=np.float32)
+    fold_splits = [
+        {"fold": 0, "train_idx": np.arange(0, 70), "val_idx": np.arange(70, 75)},
+        {"fold": 1, "train_idx": np.arange(0, 75), "val_idx": np.arange(75, 80)},
+    ]
+    ds = build_l9_origin_dataset(
+        sales_df, cal_df, sales_mat, price_mat, day_cols, fold_splits, stride=2, min_origin=20
+    )
+    for sp, fd in zip(fold_splits, ds["folds"]):
+        t_end = int(sp["train_idx"][-1])
+        iv_y = fd["inner_val"][2]
+        n_g = len(ds["l9_meta"])
+        expected_iv_y = ds["sales_l9"][:, t_end - horizon + 1 : t_end + 1].T.reshape(-1)
+        np.testing.assert_allclose(iv_y, expected_iv_y)
+        assert len(iv_y) == n_g * horizon
+        # Xác nhận sửa nhãn thuộc `val_idx` không làm thay đổi `train` hay `inner_val`.
+        assert int(t_end) < int(sp["val_idx"][0])
+
+    # 2. Toàn vẹn artifact thật trong `models/` (19 mảng `.npy`, `.txt` LF, `.ubj`, `.pt`, JSON).
+    repo_root = Path(__file__).resolve().parent.parent
+    models_dir = repo_root / "models"
+    expected_oofs = (
+        "oof_e00_seasonal_naive_7.npy",
+        "oof_e00_seasonal_naive_28.npy",
+        "oof_e01_lightgbm_tweedie.npy",
+        "oof_e02_lightgbm_tweedie.npy",
+        "oof_e03_lightgbm_tweedie.npy",
+        "oof_e04_lightgbm_tweedie.npy",
+        "oof_e05_lightgbm_tweedie.npy",
+        "oof_e06a_lightgbm_tweedie_12.npy",
+        "oof_e06b_lightgbm_poisson.npy",
+        "oof_e07_catboost.npy",
+        "oof_e08_xgboost.npy",
+        "oof_e09_lightgbm_tuned.npy",
+        "oof_e10_oof_ensemble.npy",
+        "oof_e11_xgboost_trend.npy",
+        "oof_e11dir_xgboost_mono.npy",
+        "oof_e12_l9_raw.npy",
+        "oof_e12_l9_reconciled.npy",
+        "oof_e13_mlp_l9_raw.npy",
+        "oof_e13_mlp_l9_reconciled.npy",
+    )
+    for fname in expected_oofs:
+        arr = np.load(models_dir / fname)
+        assert np.isfinite(arr).all(), f"Non-finite values in {fname}"
+        assert float(arr.min()) >= 0.0, f"Negative values in {fname}"
+
+    txt_files = sorted(models_dir.glob("*.txt"))
+    assert len(txt_files) == 40
+    for tf in txt_files:
+        assert b"\r" not in tf.read_bytes(), f"CR byte found in {tf.name}"
+
+    for meta_name in (
+        "e08_xgboost_meta.json",
+        "e11_xgboost_trend_meta.json",
+        "e11dir_xgboost_mono_meta.json",
+    ):
+        meta = json.loads((models_dir / meta_name).read_text(encoding="utf-8"))
+        assert len(meta["model_files"]) == 5
+        for f_pos, mf_rel in enumerate(meta["model_files"]):
+            bst = xgb.Booster()
+            bst.load_model(str(repo_root / mf_rel))
+            best_it = int(meta["fold_best_iterations"][f_pos])
+            assert bst.num_boosted_rounds() == best_it
+            assert bst.attr("best_iteration") == str(best_it - 1)
+
+    for f in range(5):
+        pt_path = models_dir / f"e13_mlp_l9_fold_{f}.pt"
+        assert pt_path.is_file() and pt_path.stat().st_size > 100_000
+        assert zipfile.is_zipfile(pt_path)
+
+    for mp in sorted(models_dir.glob("*_meta.json")):
+        payload = json.loads(mp.read_text(encoding="utf-8"))
+        for key in ("oof_path", "raw_oof_path", "meta_path"):
+            val = payload.get(key)
+            if val:
+                assert val.startswith("models/") and "\\" not in val and ":" not in val
+        for mf in payload.get("model_files") or []:
+            assert mf.startswith("models/") and "\\" not in mf and ":" not in mf
+
+
+def test_docs_reflect_51gb_ram_e2e_runtime_and_tv3_audit_caveats() -> None:
+    """Đảm bảo tài liệu thống nhất trần 51 GB RAM và ghi nhận trung thực cảnh báo `BAO_CAO_TV3`."""
+    repo_root = Path(__file__).resolve().parent.parent
+    for rel in (
+        "README.md",
+        "docs/IMPLEMENTATION_PLAN.md",
+        "docs/RUBRIC_AND_TEAM_PLAN.md",
+    ):
+        text = (repo_root / rel).read_text(encoding="utf-8")
+        assert ("51200" in text) or ("51.200" in text), f"Missing 51200 MB RAM in {rel}"
+        assert ("2.966" in text) or ("2,966" in text), f"Missing E10 E2E runtime in {rel}"
+        assert "keep_monotone=False" in text, f"Missing keep_monotone=False in {rel}"
+        assert "FOODS" in text, f"Missing FOODS bias caveat in {rel}"
+        assert "lag >= 28" in text, f"Missing lag >= 28 caveat in {rel}"
+        assert "stockout" in text, f"Missing stockout caveat in {rel}"
+
+    card_text = (repo_root / "models" / "MODEL_CARD.md").read_text(encoding="utf-8")
+    assert "51200 MB" in card_text
+    assert "pass 100% kiểm thử hành vi" not in card_text
+    assert "stockout" in card_text
 

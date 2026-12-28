@@ -8,6 +8,7 @@ không đụng tới tập kiểm thử niêm phong `d_1914..d_1941` (`L1.1`).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ import pandas as pd
 from scipy import stats
 
 from m5_forecasting.config import DEFAULT_SEED, M5_FORECAST_HORIZON, M5Paths
+from m5_forecasting.temporal_integrity import validate_positive_int_config
 
 # 12 cấp phân cấp chuẩn của cuộc thi M5: từ tổng toàn bộ (cấp 1) đến item|store (cấp 12).
 M5_HIERARCHY_LEVEL_COLS: tuple[tuple[str, ...], ...] = (
@@ -32,6 +34,80 @@ M5_HIERARCHY_LEVEL_COLS: tuple[tuple[str, ...], ...] = (
     ("item_id", "state_id"),
     ("item_id", "store_id"),
 )
+
+
+_INT_STR_PATTERN = re.compile(r"^[+-]?\d+$")
+
+
+def _normalize_d_num(series: pd.Series, table_name: str = "input") -> pd.Series:
+    """Chuẩn hóa cột `d_num` về số nguyên dương `int64` trước khi kiểm tra khóa, sắp xếp hoặc pivot.
+
+    Chấp nhận số nguyên dương hoặc chuỗi số nguyên hợp lệ (vd. `"6"`, `"10"`).
+    Từ chối `NaN`, `Inf`, `bool`, giá trị có phần thập phân (`7.9`, `"7.9"`) và số `<= 0`.
+    """
+    if series.isna().any():
+        raise ValueError(f"{table_name} contains missing key values in column 'd_num'")
+    if pd.api.types.is_bool_dtype(series):
+        raise ValueError(f"{table_name} contains boolean values in column 'd_num'")
+
+    if pd.api.types.is_integer_dtype(series):
+        arr = series.to_numpy(dtype=np.int64)
+    elif pd.api.types.is_float_dtype(series):
+        f_arr = series.to_numpy(dtype=np.float64)
+        if not np.isfinite(f_arr).all():
+            raise ValueError(f"{table_name} contains non-finite values in column 'd_num'")
+        if not np.all(np.floor(f_arr) == f_arr):
+            raise ValueError(
+                f"{table_name} contains fractional values in column 'd_num'; expected integers"
+            )
+        arr = f_arr.astype(np.int64)
+    else:
+        parsed: list[int] = []
+        for raw in series.tolist():
+            if isinstance(raw, (bool, np.bool_)):
+                raise ValueError(f"{table_name} contains boolean values in column 'd_num'")
+            if isinstance(raw, (int, np.integer)):
+                parsed.append(int(raw))
+            elif isinstance(raw, (float, np.floating)):
+                f_val = float(raw)
+                if not np.isfinite(f_val):
+                    raise ValueError(f"{table_name} contains non-finite values in column 'd_num'")
+                if not f_val.is_integer():
+                    raise ValueError(
+                        f"{table_name} contains fractional values in column 'd_num'; "
+                        "expected integers"
+                    )
+                parsed.append(int(f_val))
+            elif isinstance(raw, str):
+                token = raw.strip()
+                if not _INT_STR_PATTERN.match(token):
+                    raise ValueError(
+                        f"{table_name} contains non-integer d_num string {raw!r}; "
+                        "expected positive integer"
+                    )
+                parsed.append(int(token))
+            else:
+                raise ValueError(
+                    f"{table_name} contains invalid d_num value {raw!r}; expected positive integer"
+                )
+        arr = np.asarray(parsed, dtype=np.int64)
+
+    if arr.size > 0 and np.any(arr <= 0):
+        raise ValueError(f"{table_name} contains non-positive values in column 'd_num'")
+    return pd.Series(arr, index=series.index, name=series.name, dtype=np.int64)
+
+
+def _normalize_expected_days(days: Sequence[int] | None, param_name: str) -> list[int] | None:
+    """Chuẩn hóa danh sách ngày kỳ vọng về danh sách số nguyên dương đã sắp xếp không trùng."""
+    if days is None:
+        return None
+    day_series = pd.Series(list(days))
+    if day_series.empty:
+        raise ValueError(f"{param_name} must not be empty")
+    norm = _normalize_d_num(day_series, table_name=param_name)
+    if norm.duplicated().any():
+        raise ValueError(f"{param_name} must not contain duplicate day indices")
+    return sorted(int(v) for v in norm.tolist())
 
 
 def _format_series_id(key: Any, group_cols: tuple[str, ...]) -> str:
@@ -105,6 +181,8 @@ def compute_m5_hierarchy_weights(
     price_col: str = "sell_price",
     sales_col: str = "sales",
     window_days: int = M5_FORECAST_HORIZON,
+    *,
+    allow_sparse_train: bool = False,
 ) -> pd.DataFrame:
     """Tính trọng số doanh thu đô-la cho 12 cấp M5 chỉ từ dữ liệu huấn luyện.
 
@@ -123,25 +201,64 @@ def compute_m5_hierarchy_weights(
     Ngoại lệ:
         ValueError: Nếu `window_days < 1`, thiếu cột bắt buộc, hoặc doanh thu âm.
     """
-    if window_days < 1:
-        raise ValueError(f"window_days must be >= 1, got {window_days}")
+    window_days = validate_positive_int_config(window_days, "window_days")
+    if train_sales_dollar_df.empty:
+        raise ValueError("train_sales_dollar_df must not be empty")
     for required in (price_col, sales_col):
         if required not in train_sales_dollar_df.columns:
             raise ValueError(f"Missing required column: {required}")
 
     work = train_sales_dollar_df.copy()
-    dollar_sales = (
-        work[sales_col].to_numpy(dtype=np.float64) * work[price_col].to_numpy(dtype=np.float64)
-    )
-    if np.any(dollar_sales < 0):
-        raise ValueError("Dollar sales must be non-negative")
+    metadata_cols = ("item_id", "dept_id", "cat_id", "store_id", "state_id")
+    missing_meta = [col for col in metadata_cols if col not in work.columns]
+    if missing_meta:
+        raise ValueError(f"Missing hierarchy metadata column(s): {missing_meta}")
+    for col in metadata_cols:
+        if work[col].isna().any():
+            raise ValueError(f"train_df contains missing key values in column '{col}'")
+    meta_unique = work[list(metadata_cols)].drop_duplicates()
+    if meta_unique.duplicated(subset=["item_id", "store_id"]).any():
+        raise ValueError("Inconsistent hierarchy metadata for (item_id, store_id) in train_df")
+
+    sales_arr = work[sales_col].to_numpy(dtype=np.float64)
+    prices_arr = work[price_col].to_numpy(dtype=np.float64)
+    if not np.isfinite(sales_arr).all():
+        raise ValueError(f"{sales_col} must be finite")
+    if np.any(sales_arr < 0.0):
+        raise ValueError(f"{sales_col} must be non-negative")
 
     # Chống rò rỉ L2: chỉ lấy doanh thu `window_days` (mặc định 28) ngày cuối của tập train.
     if "d_num" in work.columns:
+        work["d_num"] = _normalize_d_num(work["d_num"], table_name="train_df")
+        if work.duplicated(subset=["item_id", "store_id", "d_num"]).any():
+            raise ValueError("Duplicate (item_id, store_id, d_num) keys found in train_df")
         unique_days = np.sort(work["d_num"].unique())
+        if not allow_sparse_train:
+            expected_cells = len(meta_unique) * len(unique_days)
+            if len(work) != expected_cells:
+                raise ValueError("Missing (item_id, store_id, d_num) cells in train_df")
+            if len(unique_days) > 1 and not np.all(np.diff(unique_days) == 1):
+                raise ValueError(
+                    "train_df has non-contiguous d_num schedule (missing entire day(s))"
+                )
         selected_days = unique_days[-window_days:]
         in_window = work["d_num"].isin(selected_days).to_numpy()
-        dollar_sales = np.where(in_window, dollar_sales, 0.0)
+    else:
+        in_window = np.ones(len(work), dtype=bool)
+
+    win_sales = sales_arr[in_window]
+    win_prices = prices_arr[in_window]
+    if np.any((win_sales > 0.0) & ((~np.isfinite(win_prices)) | (win_prices <= 0.0))):
+        raise ValueError(
+            "Positive train sales encountered with missing or non-positive sell_price "
+            "in weight window"
+        )
+    safe_win_prices = np.where(np.isnan(win_prices), 0.0, win_prices)
+    if np.any(safe_win_prices < 0.0) or not np.isfinite(safe_win_prices).all():
+        raise ValueError("Train prices in weight window must be finite and non-negative")
+
+    dollar_sales = np.zeros(len(work), dtype=np.float64)
+    dollar_sales[in_window] = win_sales * safe_win_prices
 
     work["__dollar_sales__"] = dollar_sales
 
@@ -162,6 +279,55 @@ def compute_m5_hierarchy_weights(
 
     agg["weight"] = weights
     return agg[["level_id", "series_id", "weight"]].reset_index(drop=True)
+
+
+def compute_rmsse_denominator(y_train: np.ndarray) -> float:
+    """Tính mẫu số `RMSSE` chuẩn M5 kể từ ngày đầu tiên có doanh số dương.
+
+    Theo M5 Competitors' Guide (trang 6), với chỉ số ngày bán đầu tiên `s` (0-based,
+    `y_train[s] > 0`) và độ dài lịch sử `T = len(y_train)`:
+        `D = mean((y_train[t] - y_train[t - 1])^2)` với `t = s + 1 .. T - 1`.
+    Trả về `0.0` nếu chuỗi toàn số 0 hoặc không có đủ sai phân kể từ ngày bán đầu tiên.
+    """
+    train_arr = np.asarray(y_train, dtype=np.float64)
+    if train_arr.ndim != 1 or len(train_arr) < 2:
+        raise ValueError("y_train must be a 1D array with at least 2 observations")
+    if not np.isfinite(train_arr).all():
+        raise ValueError("y_train must be finite")
+    if np.any(train_arr < 0.0):
+        raise ValueError("y_train must be non-negative")
+
+    nz_idx = np.flatnonzero(train_arr > 0.0)
+    if nz_idx.size == 0:
+        return 0.0
+    first_nz = int(nz_idx[0])
+    if first_nz >= len(train_arr) - 1:
+        return 0.0
+    active = train_arr[first_nz:]
+    return float(np.mean(np.diff(active) ** 2))
+
+
+def compute_rmsse_denominators_2d(y_train_2d: np.ndarray) -> np.ndarray:
+    """Tính vector mẫu số `RMSSE` chuẩn M5 cho ma trận chuỗi 2D `(n_series, n_train)`."""
+    arr = np.asarray(y_train_2d, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        raise ValueError("y_train_2d must be a 2D array with at least 2 time steps")
+    if not np.isfinite(arr).all():
+        raise ValueError("y_train_2d must be finite")
+    if np.any(arr < 0.0):
+        raise ValueError("y_train_2d must be non-negative")
+
+    n_series, n_train = arr.shape
+    nz_mask = arr > 0.0
+    has_nz = nz_mask.any(axis=1)
+    first_nz = np.where(has_nz, np.argmax(nz_mask, axis=1), n_train)
+
+    diffs = np.diff(arr, axis=1)
+    t_idx = np.arange(1, n_train, dtype=np.int64)[None, :]
+    active_mask = t_idx > first_nz[:, None]
+    sum_sq_diff = np.sum(np.where(active_mask, diffs * diffs, 0.0), axis=1)
+    active_diffs = np.maximum(0, (n_train - 1) - first_nz)
+    return np.where(active_diffs > 0, sum_sq_diff / np.maximum(active_diffs, 1), 0.0)
 
 
 def compute_rmsse(
@@ -204,11 +370,13 @@ def compute_rmsse(
     if np.any(train_arr < 0.0) or np.any(true_arr < 0.0):
         raise ValueError("y_train and y_true must be non-negative")
 
-    # Công thức M5: RMSSE = sqrt(MSE(y_true, y_pred) / mean((y_train[t] - y_train[t-1])^2)).
+    # Công thức M5 (M5 Competitors' Guide, trang 6):
+    # mẫu số chỉ tính từ ngày bán dương đầu tiên `s` đến cuối tập train `T`.
     numerator = float(np.mean((true_arr - pred_arr) ** 2))
-    denominator = float(np.mean(np.diff(train_arr) ** 2))
+    denominator = compute_rmsse_denominator(train_arr)
     if denominator == 0.0:
-        # Chuỗi train phẳng hoàn toàn: sai số 0 trả về 0, còn lại kẹp mẫu số `1e-12` để ổn định.
+        # Không đủ sai phân hoặc chuỗi sau `s` phẳng hoàn toàn:
+        # sai số 0 trả về 0.0, ngược lại kẹp mẫu số `1e-12` để giữ kết quả hữu hạn.
         if numerator == 0.0:
             return 0.0
         denominator = 1e-12
@@ -249,21 +417,53 @@ def _pivot_long_to_wide(
     df: pd.DataFrame,
     value_col: str,
     metadata_cols: tuple[str, ...],
+    *,
+    require_complete_grid: bool = True,
+    table_name: str = "input",
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Xoay DataFrame dạng dài sang dạng rộng theo `d_num` để bảo toàn thứ tự thời gian."""
+    """Xoay DataFrame dạng dài sang dạng rộng theo `d_num` kèm kiểm định tính toàn vẹn khóa."""
     required = [*metadata_cols, "d_num", value_col]
     missing = [col for col in required if col not in df.columns]
     if missing:
-        raise ValueError(f"Missing required column(s): {missing}")
+        raise ValueError(f"Missing required column(s) in {table_name}: {missing}")
+    if df.empty:
+        raise ValueError(f"{table_name} must not be empty")
 
-    pivoted = df.pivot_table(
+    for col in metadata_cols:
+        if df[col].isna().any():
+            raise ValueError(f"{table_name} contains missing key values in column '{col}'")
+
+    work = df.copy()
+    work["d_num"] = _normalize_d_num(work["d_num"], table_name=table_name)
+
+    vals = work[value_col].to_numpy(dtype=np.float64)
+    if not np.isfinite(vals).all():
+        raise ValueError(f"{table_name} contains non-finite values in column '{value_col}'")
+
+    if {"item_id", "store_id"}.issubset(metadata_cols):
+        if work.duplicated(subset=["item_id", "store_id", "d_num"]).any():
+            raise ValueError(
+                f"Duplicate (item_id, store_id, d_num) keys found in {table_name}"
+            )
+        meta_unique = work[list(metadata_cols)].drop_duplicates()
+        if meta_unique.duplicated(subset=["item_id", "store_id"]).any():
+            raise ValueError(
+                f"Inconsistent hierarchy metadata for (item_id, store_id) in {table_name}"
+            )
+    elif work.duplicated(subset=[*metadata_cols, "d_num"]).any():
+        raise ValueError(f"Duplicate metadata/day keys found in {table_name}")
+
+    pivoted = work.pivot(
         index=list(metadata_cols),
         columns="d_num",
         values=value_col,
-        aggfunc="sum",
-        fill_value=0.0,
     )
-    # Sắp xếp cột `d_num` tăng dần để sai phân bậc 1 `np.diff` trong `RMSSE` luôn đúng trình tự.
+    if require_complete_grid and pivoted.isna().any().any():
+        raise ValueError(f"Missing (item_id, store_id, d_num) cells in {table_name}")
+    if not require_complete_grid:
+        pivoted = pivoted.fillna(0.0)
+
+    # Sắp xếp cột `d_num` tăng dần theo số nguyên để `np.diff` trong `RMSSE` luôn đúng trình tự.
     pivoted = pivoted.sort_index(axis=1)
     day_cols = [f"d_{int(c)}" for c in pivoted.columns]
     pivoted.columns = day_cols
@@ -275,6 +475,11 @@ def evaluate_m5_hierarchy(
     val_true_df: pd.DataFrame,
     val_pred_df: pd.DataFrame,
     weight_window_days: int = M5_FORECAST_HORIZON,
+    *,
+    allow_sparse_train: bool = False,
+    expected_train_days: Sequence[int] | None = None,
+    expected_val_days: Sequence[int] | None = None,
+    expected_horizon: int | None = None,
 ) -> dict[str, Any]:
     """Chạy đánh giá `WRMSSE` 12 cấp đầy đủ trên các DataFrame dạng dài.
 
@@ -283,28 +488,88 @@ def evaluate_m5_hierarchy(
         val_true_df: Dữ liệu thực tế kỳ đánh giá.
         val_pred_df: Dữ liệu dự báo (dùng cột `pred` nếu có, ngược lại dùng cột `sales`).
         weight_window_days: Số ngày cuối tập train dùng tính trọng số đô-la (`L2`).
+        allow_sparse_train: Mặc định `False` (yêu cầu lưới train đầy đủ, không âm thầm điền `0`).
+            Chỉ bật `True` khi dữ liệu train thưa có kiểm soát cho chuỗi ngừng bán.
+        expected_train_days: Lịch ngày `d_num` kỳ vọng của tập train (nếu có).
+        expected_val_days: Lịch ngày `d_num` kỳ vọng của tập validation (nếu có).
+        expected_horizon: Chân trời dự báo kỳ vọng của kỳ validation (nếu có).
 
     Trả về:
         Từ điển gồm `wrmsse` tổng, `level_wrmsse` cho từng cấp `1..12` và `n_series`.
 
     Ngoại lệ:
-        ValueError: Nếu cột ngày lệch nhau hoặc không khớp danh sách chuỗi giữa 3 tập.
+        ValueError: Nếu cột ngày lệch nhau, sai khóa, chồng lấn train/val hoặc thiếu lưới.
     """
     metadata_cols = ("item_id", "dept_id", "cat_id", "store_id", "state_id")
+    weight_window_days = validate_positive_int_config(weight_window_days, "weight_window_days")
+    exp_train = _normalize_expected_days(expected_train_days, "expected_train_days")
+    exp_val = _normalize_expected_days(expected_val_days, "expected_val_days")
+    if expected_horizon is not None and (
+        isinstance(expected_horizon, bool)
+        or not isinstance(expected_horizon, (int, np.integer))
+        or int(expected_horizon) < 1
+    ):
+        raise ValueError(f"expected_horizon must be a positive integer, got {expected_horizon}")
+
     weights_df = compute_m5_hierarchy_weights(
         train_df,
         price_col="sell_price",
         sales_col="sales",
         window_days=weight_window_days,
+        allow_sparse_train=allow_sparse_train,
     )
 
-    train_wide, train_days = _pivot_long_to_wide(train_df, "sales", metadata_cols)
-    true_wide, true_days = _pivot_long_to_wide(val_true_df, "sales", metadata_cols)
+    train_wide, train_days = _pivot_long_to_wide(
+        train_df,
+        "sales",
+        metadata_cols,
+        require_complete_grid=not allow_sparse_train,
+        table_name="train_df",
+    )
+    true_wide, true_days = _pivot_long_to_wide(
+        val_true_df, "sales", metadata_cols, require_complete_grid=True, table_name="val_true_df"
+    )
     pred_col = "pred" if "pred" in val_pred_df.columns else "sales"
-    pred_wide, pred_days = _pivot_long_to_wide(val_pred_df, pred_col, metadata_cols)
+    pred_wide, pred_days = _pivot_long_to_wide(
+        val_pred_df, pred_col, metadata_cols, require_complete_grid=True, table_name="val_pred_df"
+    )
 
     if true_days != pred_days:
         raise ValueError("Validation true and prediction DataFrames have mismatched day columns")
+
+    train_days_int = [int(c[2:]) for c in train_days]
+    true_days_int = [int(c[2:]) for c in true_days]
+    if not allow_sparse_train and len(train_days_int) > 1:
+        if not np.all(np.diff(train_days_int) == 1):
+            raise ValueError("train_df has non-contiguous d_num schedule (missing entire day(s))")
+    if len(true_days_int) > 1 and not np.all(np.diff(true_days_int) == 1):
+        raise ValueError("val_true_df has non-contiguous d_num schedule (missing entire day(s))")
+    if max(train_days_int) >= min(true_days_int):
+        raise ValueError(
+            "Train and validation d_num schedules must not overlap and train must precede "
+            f"validation (train max={max(train_days_int)}, val min={min(true_days_int)})"
+        )
+    if exp_train is not None and train_days_int != exp_train:
+        raise ValueError(
+            f"train_df days {train_days_int} do not match expected_train_days {exp_train}"
+        )
+    if exp_val is not None and true_days_int != exp_val:
+        raise ValueError(
+            f"val_true_df days {true_days_int} do not match expected_val_days {exp_val}"
+        )
+    if expected_horizon is not None and len(true_days_int) != int(expected_horizon):
+        raise ValueError(
+            f"Validation horizon ({len(true_days_int)}) does not match expected_horizon "
+            f"({int(expected_horizon)})"
+        )
+
+    train_skus = set(train_wide[list(metadata_cols)].itertuples(index=False, name=None))
+    true_skus = set(true_wide[list(metadata_cols)].itertuples(index=False, name=None))
+    pred_skus = set(pred_wide[list(metadata_cols)].itertuples(index=False, name=None))
+    if true_skus != train_skus:
+        raise ValueError("SKU catalog mismatch between train_df and val_true_df")
+    if pred_skus != train_skus:
+        raise ValueError("SKU catalog mismatch between train_df and val_pred_df")
 
     train_agg = aggregate_hierarchy_levels(train_wide, train_days, metadata_cols)
     true_agg = aggregate_hierarchy_levels(true_wide, true_days, metadata_cols)
@@ -314,13 +579,15 @@ def evaluate_m5_hierarchy(
     true_prefixed = true_agg.rename(columns={c: f"true_{c}" for c in true_days})
     pred_prefixed = pred_agg.rename(columns={c: f"pred_{c}" for c in pred_days})
 
-    # Gộp `inner` và kiểm tra độ dài để bắt sớm trường hợp thiếu/lệch chuỗi giữa 3 bảng.
+    # Gộp `inner` và kiểm tra độ dài khớp tuyệt đối trên cả 4 bảng đã tổng hợp.
     merged = (
         weights_df.merge(train_prefixed, on=["level_id", "series_id"], how="inner")
         .merge(true_prefixed, on=["level_id", "series_id"], how="inner")
         .merge(pred_prefixed, on=["level_id", "series_id"], how="inner")
     )
-    if len(merged) != len(weights_df):
+    if not (
+        len(merged) == len(weights_df) == len(train_agg) == len(true_agg) == len(pred_agg)
+    ):
         raise ValueError("Hierarchy series mismatch between train, val_true, and val_pred")
 
     train_mat = merged[[f"train_{c}" for c in train_days]].to_numpy(dtype=np.float64)

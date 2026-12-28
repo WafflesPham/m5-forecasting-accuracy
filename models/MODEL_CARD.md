@@ -41,7 +41,7 @@
 - **1 Chỉ số Tối ưu hóa (Optimizing Metric):** **Hierarchical WRMSSE (12 levels)** — trọng số đô-la tính nghiêm ngặt trên 28 ngày cuối của tập **Train** thuộc từng fold (`L2` anti-leakage), mỗi cấp chiếm đúng $1/12$ tổng trọng số.
 - **3 Chỉ số Ngưỡng Thỏa Mãn (Satisficing Metrics):**
   1. Thời gian huấn luyện 5-fold CV: `< 45 phút` (`<= 2700 s`).
-  2. Bộ nhớ đỉnh (`Peak RAM`): `< 12 GB` (`<= 12288 MB`).
+  2. Bộ nhớ đỉnh (`Peak RAM`): `<= 50 GB` (`51200 MB`) theo chuẩn Colab High-RAM thống nhất (`configs/base.yaml`); `<= 24 GB` (`24576 MB`) khi chạy cục bộ trên máy 32 GB RAM (`configs/local.yaml`, `configs/stage4.yaml`).
   3. Ràng buộc vật lý & Cold-start: $\min(\hat{y}) \ge 0.0$, không `NaN/Inf`, sai số cold-start $\le 1.25\times$ Seasonal Naive.
 
 ---
@@ -72,7 +72,7 @@
 ### 6.3 Tóm Tắt Error Analysis (100 mẫu) & Ablation Study (Stage 5)
 - **Phân bổ 5 nguyên nhân gốc (100 mẫu Validation):** `stockout_zero_inflation` (*TBD%*), `promo_price_spike` (*TBD%*), `holiday_event_shift` (*TBD%*), `cold_start_new_item` (*TBD%*), `outlier_bulk_order` (*TBD%*).
 - **Ablation Study:** Ghi nhận $\Delta \text{WRMSSE}$ khi lần lượt tắt từng khối tại `notebooks/02-error-analysis.ipynb`.
-- **Kiểm định XAI (SHAP) & CheckList (MFT/INV/DIR):** Xác nhận không có đặc trưng rò rỉ `L2` chi phối bất thường; pass 100% kiểm thử hành vi.
+- **Kiểm định XAI (SHAP) & CheckList (MFT/INV/DIR):** Xác nhận không có đặc trưng rò rỉ `L2` chi phối bất thường; báo cáo đầy đủ kết quả MFT/INV/DIR và cảnh báo mô phỏng giảm giá (`E08`/`E11` vs `E11-DIR` ràng buộc đơn điệu) ở Giai đoạn 5 (kèm giới hạn cấu trúc `lag >= 28` và thiếu dữ liệu tồn kho `stockout`).
 
 ---
 

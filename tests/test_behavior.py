@@ -396,14 +396,16 @@ def test_paired_ttest_constant_nonzero_diff_without_runtime_warning() -> None:
 
 
 def test_hierarchy_weights_and_evaluation_retain_window_inactive_series() -> None:
-    """Kiểm tra trọng số và đánh giá vẫn giữ chuỗi vắng mặt ở cửa sổ cuối (trọng số `0.0`)."""
+    """Kiểm tra chuỗi ngừng bán ở cửa sổ cuối (trọng số `0.0`): tường minh hoặc chế độ thưa."""
     train_df, val_true_df, val_pred_df = _build_synthetic_hierarchy_frames()
-    # Chỉ giữ `ITEM_4` đến `d_num <= 5` để vắng mặt khỏi 4 ngày cuối (`7..10`) của tập `train`.
-    filtered_train = train_df[
-        ~((train_df["item_id"] == "ITEM_4") & (train_df["d_num"] > 5))
-    ].copy()
 
-    weights_df = compute_m5_hierarchy_weights(filtered_train, window_days=4)
+    # 1. Biểu diễn tường minh chuỗi ngừng bán bằng `sales=0.0` trên 4 ngày cuối (`7..10`) ->
+    #    hợp lệ ở chế độ lưới đầy đủ mặc định và giữ `ITEM_4` với trọng số `0.0`.
+    explicit_inactive = train_df.copy()
+    explicit_inactive.loc[
+        (explicit_inactive["item_id"] == "ITEM_4") & (explicit_inactive["d_num"] > 5), "sales"
+    ] = 0.0
+    weights_df = compute_m5_hierarchy_weights(explicit_inactive, window_days=4)
     assert weights_df["weight"].sum() == pytest.approx(1.0)
     inactive_row = weights_df[
         (weights_df["level_id"] == 10) & (weights_df["series_id"] == "ITEM_4")
@@ -411,9 +413,31 @@ def test_hierarchy_weights_and_evaluation_retain_window_inactive_series() -> Non
     assert len(inactive_row) == 1
     assert float(inactive_row["weight"].iloc[0]) == 0.0
 
-    result = evaluate_m5_hierarchy(filtered_train, val_true_df, val_pred_df, weight_window_days=4)
+    result = evaluate_m5_hierarchy(
+        explicit_inactive, val_true_df, val_pred_df, weight_window_days=4
+    )
     assert result["n_series"] == len(weights_df)
     assert np.isfinite(result["wrmsse"])
+
+    # 2. Dữ liệu thưa (xóa hẳn dòng `d_num > 5` của `ITEM_4`) bị từ chối mặc định để không
+    #    âm thầm biến dữ liệu thiếu thành doanh số `0.0`, và chỉ được chấp nhận khi bật
+    #    tường minh `allow_sparse_train=True` (cho cùng kết quả như biểu diễn `sales=0.0`).
+    filtered_train = train_df[
+        ~((train_df["item_id"] == "ITEM_4") & (train_df["d_num"] > 5))
+    ].copy()
+    with pytest.raises(ValueError, match="Missing"):
+        compute_m5_hierarchy_weights(filtered_train, window_days=4)
+    with pytest.raises(ValueError, match="Missing"):
+        evaluate_m5_hierarchy(filtered_train, val_true_df, val_pred_df, weight_window_days=4)
+
+    sparse_weights = compute_m5_hierarchy_weights(
+        filtered_train, window_days=4, allow_sparse_train=True
+    )
+    sparse_result = evaluate_m5_hierarchy(
+        filtered_train, val_true_df, val_pred_df, weight_window_days=4, allow_sparse_train=True
+    )
+    assert sparse_result["n_series"] == len(sparse_weights)
+    assert sparse_result["wrmsse"] == pytest.approx(result["wrmsse"], abs=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -437,3 +461,74 @@ def test_demo_predict_rejects_invalid_custom_predictor_outputs(
     )
     with pytest.raises(ValueError, match="non-finite or invalid-length"):
         predict_single_series(req, predictor=lambda _req: bad_output)
+
+
+def test_xgboost_monotone_price_dir_inv_mft_and_release_mask() -> None:
+    """CheckList `INV`/`DIR`/`MFT` cho XGBoost đơn điệu giá (`-1`) và mask chưa mở bán."""
+    import xgboost as xgb
+
+    from m5_forecasting.train import apply_causal_release_zero_mask
+
+    rng = np.random.default_rng(2026)
+    n_rows = 400
+    hist_mean = rng.uniform(0.5, 10.0, size=n_rows).astype(np.float32)
+    # Cố tình tạo nhiễu quan sát ngược chiều: giá giảm (`price_rel` thấp) đi kèm doanh số thấp.
+    price_rel = rng.uniform(0.7, 1.3, size=n_rows).astype(np.float32)
+    price_mom = rng.uniform(0.8, 1.2, size=n_rows).astype(np.float32)
+    price_max = rng.uniform(0.6, 1.0, size=n_rows).astype(np.float32)
+    y = np.maximum(
+        0.5 * hist_mean + 4.0 * (price_rel - 0.7) + rng.normal(0.0, 0.3, size=n_rows),
+        0.0,
+    ).astype(np.float32)
+    X = np.column_stack([hist_mean, price_rel, price_mom, price_max]).astype(np.float32)
+
+    dtr = xgb.DMatrix(X, label=y)
+    bst = xgb.train(
+        params={
+            "objective": "reg:tweedie",
+            "tweedie_variance_power": 1.1,
+            "max_depth": 4,
+            "learning_rate": 0.1,
+            "tree_method": "hist",
+            "device": "cpu",
+            "seed": 42,
+            "monotone_constraints": (1, -1, -1, -1),
+        },
+        dtrain=dtr,
+        num_boost_round=30,
+    )
+
+    base_pred = np.clip(bst.predict(xgb.DMatrix(X)), 0.0, None)
+
+    # INV: hoán vị thứ tự dòng phải bảo toàn chính xác từng dự báo.
+    perm = rng.permutation(n_rows)
+    perm_pred = np.clip(bst.predict(xgb.DMatrix(X[perm])), 0.0, None)
+    assert float(np.max(np.abs(perm_pred - base_pred[perm]))) == 0.0
+
+    # DIR (-20% trên 3 cột giá tương đối): 100% không giảm và tổng dự báo >= baseline.
+    X_promo = X.copy()
+    X_promo[:, 1:] = X_promo[:, 1:] * 0.8
+    promo_pred = np.clip(bst.predict(xgb.DMatrix(X_promo)), 0.0, None)
+    assert float(np.mean(promo_pred >= base_pred - 1e-6)) == 1.0
+    assert float(promo_pred.sum() / max(base_pred.sum(), 1e-9)) >= 1.0
+
+    # DIR (tăng lịch sử bán 1.5x): tổng dự báo tăng rõ rệt.
+    X_up = X.copy()
+    X_up[:, 0] = X_up[:, 0] * 1.5
+    up_pred = np.clip(bst.predict(xgb.DMatrix(X_up)), 0.0, None)
+    assert float(np.mean(up_pred >= base_pred - 1e-6)) == 1.0
+    assert float(up_pred.sum()) > float(base_pred.sum())
+
+    # MFT: lịch sử bằng 0 cho dự báo hữu hạn, không âm và nhỏ hơn rõ rệt mẫu trung bình.
+    X_zero = X.copy()
+    X_zero[:, 0] = 0.0
+    zero_pred = np.clip(bst.predict(xgb.DMatrix(X_zero)), 0.0, None)
+    assert np.isfinite(zero_pred).all() and float(zero_pred.min()) >= 0.0
+    assert float(zero_pred.mean()) < float(base_pred.mean())
+
+    # Cold-start causal release zero mask: ô `sell_price = NaN` phải về đúng `0.0`.
+    preds_2d = np.full((2, 4), 3.5, dtype=np.float32)
+    prices_2d = np.array([[np.nan, np.nan, 2.0, 2.0], [1.5, np.nan, 1.5, 1.5]], dtype=np.float32)
+    masked = apply_causal_release_zero_mask(preds_2d, prices_2d)
+    assert float(masked[0, 0]) == 0.0 and float(masked[0, 1]) == 0.0
+    assert float(masked[1, 1]) == 0.0 and float(masked[0, 2]) == pytest.approx(3.5)

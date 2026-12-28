@@ -1,0 +1,244 @@
+{
+  "exp_id": "E13",
+  "hypothesis": "PyTorch Residual MLP + Entity Embeddings neo goc origin o cap L9 (Store x Dept) + Damped Proportional Reconciliation L9->L12 qua Nested LOFO",
+  "model_name": "mlp_l9_entity_embeddings",
+  "val_wrmsse_mean": 0.5983783339136348,
+  "val_wrmsse_std": 0.055375045733177995,
+  "fold_wrmsse": [
+    0.6013284148139368,
+    0.6174334527926062,
+    0.6553149306583799,
+    0.6244913446875098,
+    0.4933235266157415
+  ],
+  "fold_level_wrmsse": {
+    "0": {
+      "1": 0.3965100962599183,
+      "2": 0.45066292941375213,
+      "3": 0.4927425734470635,
+      "4": 0.4247555484215888,
+      "5": 0.5027236058936093,
+      "6": 0.510169457675026,
+      "7": 0.5777883977283308,
+      "8": 0.5734640314699271,
+      "9": 0.6359868028622697,
+      "10": 0.9169977864267898,
+      "11": 0.8842369941357933,
+      "12": 0.8499027540331728
+    },
+    "1": {
+      "1": 0.43712144655655666,
+      "2": 0.46603372238829754,
+      "3": 0.5039621273879189,
+      "4": 0.5215990537834512,
+      "5": 0.5381250329706858,
+      "6": 0.5424349318999885,
+      "7": 0.5734967287846366,
+      "8": 0.5849030948327039,
+      "9": 0.6342109884563069,
+      "10": 0.8920654689091669,
+      "11": 0.8690188039637645,
+      "12": 0.846230033577797
+    },
+    "2": {
+      "1": 0.46280790609534816,
+      "2": 0.49983804245272423,
+      "3": 0.5447139782897353,
+      "4": 0.5047839427049866,
+      "5": 0.6002368620872689,
+      "6": 0.5523344566200423,
+      "7": 0.6486909734119799,
+      "8": 0.6037067409473383,
+      "9": 0.6996544016617691,
+      "10": 0.9438503202345269,
+      "11": 0.918076936358893,
+      "12": 0.8850846070359454
+    },
+    "3": {
+      "1": 0.3915071694969815,
+      "2": 0.47919615650036307,
+      "3": 0.5783940123363238,
+      "4": 0.44626803141812893,
+      "5": 0.4772600509358092,
+      "6": 0.5407340319790362,
+      "7": 0.5759186471796305,
+      "8": 0.6508574422500504,
+      "9": 0.6931797277139123,
+      "10": 0.9042407328004722,
+      "11": 0.8908359914446078,
+      "12": 0.8655041421948007
+    },
+    "4": {
+      "1": 0.19092907892719652,
+      "2": 0.31202178491714383,
+      "3": 0.4136178750783504,
+      "4": 0.2533830273635716,
+      "5": 0.3484503492640212,
+      "6": 0.3814523026046431,
+      "7": 0.4514904410076254,
+      "8": 0.49044645515676655,
+      "9": 0.5574010169108211,
+      "10": 0.8367152623533531,
+      "11": 0.8439797035206041,
+      "12": 0.8399950222848023
+    }
+  },
+  "train_time_sec": 356.51,
+  "peak_ram_mb": 2449.9,
+  "min_pred": 0.0,
+  "oof_mean": 1.2940588078062296,
+  "all_preds_finite": true,
+  "decision": "keep",
+  "notes": "[v2:reconciled_with_v2_e08] raw_L9=0.6685 vs E08_v2_L9=0.6912; lams=[0.55, 0.5, 0.55, 0.5, 0.55]; legacy=0.638116->v2=0.598378",
+  "satisficing": {
+    "train_time_ok": true,
+    "ram_ok": true,
+    "non_negative_ok": true,
+    "all_passed": true
+  },
+  "oof_path": "models/v2_m5_guide_wrmsse/oof_e13_mlp_l9_reconciled.npy",
+  "meta_path": "models/v2_m5_guide_wrmsse/e13_mlp_l9_meta.json",
+  "metric_version": "m5_guide_leading_zero_v2",
+  "structural_zero_version": "causal_release_price_gt0_v2",
+  "reconciliation_version": "l9_to_l12_masked_base_v2",
+  "oof_release_zero_audit": {
+    "compliant": true,
+    "n_unreleased_cells": 1065,
+    "n_unreleased_positive": 0,
+    "n_unreleased_nonzero": 0,
+    "max_unreleased_pred": 0.0,
+    "per_fold_positive": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "peak_vram_mb": 504.51,
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "param_count": 84367,
+  "raw_oof_path": "models/v2_m5_guide_wrmsse/oof_e13_mlp_l9_raw.npy",
+  "model_files": [
+    "models/e13_mlp_l9_fold_0.pt",
+    "models/e13_mlp_l9_fold_1.pt",
+    "models/e13_mlp_l9_fold_2.pt",
+    "models/e13_mlp_l9_fold_3.pt",
+    "models/e13_mlp_l9_fold_4.pt"
+  ],
+  "l9_wrmsse_e08_sum": 0.691183,
+  "l9_wrmsse_e12_raw": 0.6828,
+  "l9_wrmsse_e13_raw": 0.668462,
+  "l9_fold_wrmsse_e13_raw": [
+    0.669287,
+    0.634308,
+    0.750285,
+    0.706188,
+    0.582244
+  ],
+  "nested_lofo_lambdas_e08": [
+    0.55,
+    0.5,
+    0.55,
+    0.5,
+    0.55
+  ],
+  "clip_bounds": [
+    0.75,
+    1.25
+  ],
+  "best_epochs": [
+    10,
+    16,
+    15,
+    4,
+    3
+  ],
+  "fold_times_sec": [
+    74.4,
+    102.32,
+    95.34,
+    41.94,
+    37.86
+  ],
+  "feature_cols": [
+    "l9_group_id",
+    "store_id",
+    "dept_id",
+    "cat_id",
+    "state_id",
+    "wday",
+    "month",
+    "event_name_1",
+    "event_type_1",
+    "origin_roll_mean_7",
+    "origin_roll_mean_14",
+    "origin_roll_mean_28",
+    "origin_roll_mean_56",
+    "origin_roll_std_28",
+    "origin_trend_7_56",
+    "origin_trend_14_56",
+    "origin_same_wday_mean_4w",
+    "origin_same_wday_ratio",
+    "origin_yoy_lag_364",
+    "h",
+    "wday_sin",
+    "wday_cos",
+    "month_sin",
+    "month_cos",
+    "mday",
+    "is_weekend",
+    "snap_active",
+    "snap_foods",
+    "days_to_next_event",
+    "days_since_prev_event",
+    "active_skus",
+    "mean_price_ratio_vs_origin"
+  ],
+  "reference_wrmsse": 0.6195447077974255,
+  "cold_start_diagnostics": {
+    "recent_weeks_threshold": 8,
+    "max_allowed_ratio": 1.25,
+    "cold_recent_ratio_per_fold": {
+      "0": 0.7494860812502606,
+      "1": 0.6943248116204639,
+      "2": 0.8333250383248931,
+      "3": 0.8678141926404119,
+      "4": 0.7840015653940859
+    },
+    "unseen_in_train_ratio_per_fold": {
+      "0": 0.9175008241936392,
+      "1": 0.8652012115072579,
+      "2": 0.8139282026588059
+    },
+    "max_cold_recent_ratio": 0.8678141926404119,
+    "max_unseen_in_train_ratio": 0.9175008241936392,
+    "cold_start_ok": true
+  },
+  "reproducibility": {
+    "seed": 42,
+    "python_version": "3.12.16",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "packages": {
+      "numpy": "2.5.5",
+      "pandas": "3.1.1",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.18.1",
+      "lightgbm": "4.7.0",
+      "catboost": "1.2.10",
+      "xgboost": "3.5.0",
+      "optuna": "5.1.0",
+      "pandera": "0.37.1"
+    }
+  },
+  "result_origin": "recomputed_reconciliation_from_v2_e08_and_v1_raw_l9",
+  "legacy_val_wrmsse_mean": 0.6381156064043518,
+  "oof_sha256": "94b4ce6cb73621e0e0f666419a3ea48f247f898e6a3f1a8923cc86a81e533b00",
+  "fingerprint_algorithm": "sha256",
+  "raw_oof_sha256": "a30031778345598a169f757ee1c3a7f70a3f966c156204f7c249b94e3bd38a96",
+  "input_oof_fingerprints": {
+    "base_e08": "c22addc35a9d9088e527cd834992b80b30b6784da4625dd47ad88f6d45ff3658"
+  }
+}

@@ -4,4 +4,5 @@ models/*.txt text eol=lf
 models/*.json text eol=lf
 models/*.cbm binary
 models/*.ubj binary
+models/*.pt binary
 models/*.npy binary

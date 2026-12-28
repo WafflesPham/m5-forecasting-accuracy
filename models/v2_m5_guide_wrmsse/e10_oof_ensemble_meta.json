@@ -1,0 +1,277 @@
+{
+  "exp_id": "E10",
+  "hypothesis": "OOF Blending da ho mo hinh (LGBM + CatBoost + XGBoost) bang Nested LOFO toi uu truc tiep WRMSSE 12 cap + kiem dinh Reconciliation",
+  "model_name": "oof_ensemble",
+  "val_wrmsse_mean": 0.6253556365596061,
+  "val_wrmsse_std": 0.037311444996698896,
+  "fold_wrmsse": [
+    0.663293791936109,
+    0.6161940544283302,
+    0.6494028112722594,
+    0.6405613107566995,
+    0.5573262144046325
+  ],
+  "fold_level_wrmsse": {
+    "0": {
+      "1": 0.47725476659588306,
+      "2": 0.5337173827582277,
+      "3": 0.5719753945727319,
+      "4": 0.5136642923878055,
+      "5": 0.5924358730176991,
+      "6": 0.5997484250046489,
+      "7": 0.6689575250446125,
+      "8": 0.650971497017339,
+      "9": 0.7129688482910741,
+      "10": 0.9096280299738687,
+      "11": 0.8802930468461206,
+      "12": 0.8479104217232967
+    },
+    "1": {
+      "1": 0.40332944159529893,
+      "2": 0.47495375153523633,
+      "3": 0.5288921908594757,
+      "4": 0.4815183108765422,
+      "5": 0.5102203159538061,
+      "6": 0.536221473666977,
+      "7": 0.5821100404342047,
+      "8": 0.6024024138028454,
+      "9": 0.6630479977690507,
+      "10": 0.8918894722138055,
+      "11": 0.8714795097338535,
+      "12": 0.8482637346988666
+    },
+    "2": {
+      "1": 0.45331348308104336,
+      "2": 0.4929451059918401,
+      "3": 0.569380396198145,
+      "4": 0.4721837813696592,
+      "5": 0.5790612114597149,
+      "6": 0.5260679653413723,
+      "7": 0.6357535912988801,
+      "8": 0.6100855690765963,
+      "9": 0.7124254354760128,
+      "10": 0.9410462904344332,
+      "11": 0.9158898572284201,
+      "12": 0.8846810483109953
+    },
+    "3": {
+      "1": 0.3893484314569642,
+      "2": 0.4845584928502335,
+      "3": 0.5986247885771475,
+      "4": 0.45931811011871493,
+      "5": 0.5198212432798468,
+      "6": 0.5516556340463246,
+      "7": 0.611713026857824,
+      "8": 0.6727251524451981,
+      "9": 0.7348020755999659,
+      "10": 0.9053554618729138,
+      "11": 0.8915723338066598,
+      "12": 0.8672409781686011
+    },
+    "4": {
+      "1": 0.33257662970631185,
+      "2": 0.38647727023537415,
+      "3": 0.48095175320567063,
+      "4": 0.38236874924369946,
+      "5": 0.4422362452321609,
+      "6": 0.45104195134970254,
+      "7": 0.517332878953804,
+      "8": 0.5572258081839828,
+      "9": 0.6149434613801001,
+      "10": 0.8354611094702922,
+      "11": 0.844923730047697,
+      "12": 0.8423749858467937
+    }
+  },
+  "train_time_sec": 102.83062900000368,
+  "peak_ram_mb": 2084.63671875,
+  "min_pred": 0.0,
+  "oof_mean": 1.3189218044281006,
+  "all_preds_finite": true,
+  "decision": "keep",
+  "notes": "Nested LOFO OOF Blend (E09_lightgbm_tuned=0.117, E06a_lightgbm_tweedie_12=0.000, E06b_lightgbm_poisson=0.000, E05_lightgbm_tweedie=0.000, E07_catboost=0.000, E08_xgboost=0.883); Cat-Scale Reconciliation KEPT (strict LOFO 0.6299->0.6254); cold_start_max_ratio=0.8654/0.9120 (PASS<=1.25x); in_sample_wrmsse=0.6282; delta_vs_best_single=-0.0031; folds=[0.6633, 0.6162, 0.6494, 0.6406, 0.5573]",
+  "satisficing": {
+    "train_time_ok": true,
+    "ram_ok": true,
+    "non_negative_ok": true,
+    "all_passed": true
+  },
+  "oof_path": "models/v2_m5_guide_wrmsse/oof_e10_oof_ensemble.npy",
+  "meta_path": "models/v2_m5_guide_wrmsse/e10_oof_ensemble_meta.json",
+  "metric_version": "m5_guide_leading_zero_v2",
+  "structural_zero_version": "causal_release_price_gt0_v2",
+  "reconciliation_version": "l9_to_l12_masked_base_v2",
+  "oof_release_zero_audit": {
+    "compliant": true,
+    "n_unreleased_cells": 1065,
+    "n_unreleased_positive": 0,
+    "n_unreleased_nonzero": 0,
+    "max_unreleased_pred": 0.0,
+    "per_fold_positive": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "candidate_names": [
+    "E09_lightgbm_tuned",
+    "E06a_lightgbm_tweedie_12",
+    "E06b_lightgbm_poisson",
+    "E05_lightgbm_tweedie",
+    "E07_catboost",
+    "E08_xgboost"
+  ],
+  "consensus_weights": {
+    "E09_lightgbm_tuned": 0.11694592051712885,
+    "E06a_lightgbm_tweedie_12": 3.1474402242301913e-17,
+    "E06b_lightgbm_poisson": 1.326852536317827e-17,
+    "E05_lightgbm_tweedie": 0.0,
+    "E07_catboost": 0.0,
+    "E08_xgboost": 0.8830540794828711
+  },
+  "lofo_weights_per_fold": [
+    [
+      0.3306189351138201,
+      0.0,
+      0.0,
+      3.983085002616099e-18,
+      0.0,
+      0.6693810648861799
+    ],
+    [
+      0.009923705635083544,
+      0.0,
+      0.0,
+      3.2211115683754204e-16,
+      1.1378814203196483e-17,
+      0.9900762943649162
+    ],
+    [
+      0.0893838255007226,
+      9.595652498856208e-17,
+      1.1701298933783388e-17,
+      0.0,
+      2.3474557598738596e-17,
+      0.9106161744992773
+    ],
+    [
+      0.09236718397802995,
+      0.0,
+      1.6301147327133783e-17,
+      0.0,
+      5.764746199851765e-19,
+      0.9076328160219701
+    ],
+    [
+      0.09820652381790339,
+      0.0,
+      0.0,
+      5.896499933674658e-16,
+      1.3721799343165836e-17,
+      0.901793476182096
+    ]
+  ],
+  "in_sample_blend_wrmsse": 0.6282117572015696,
+  "bottom_up_lofo_wrmsse_mean": 0.6299310994358194,
+  "bottom_up_lofo_wrmsse_std": 0.05986045340652263,
+  "bottom_up_fold_wrmsse": [
+    0.6367134412502582,
+    0.6545700170063532,
+    0.6864696858759838,
+    0.657359208267565,
+    0.5145431447789365
+  ],
+  "reconciliation_applied": true,
+  "reconciliation_lofo_wrmsse_mean": 0.6253556365596061,
+  "reconciliation_fold_wrmsse": [
+    0.663293791936109,
+    0.6161940544283302,
+    0.6494028112722594,
+    0.6405613107566995,
+    0.5573262144046325
+  ],
+  "lofo_cat_scales_per_fold": [
+    {
+      "FOODS": 1.0431632078125601,
+      "HOBBIES": 0.9848403210455771,
+      "HOUSEHOLD": 1.0117518134798298
+    },
+    {
+      "FOODS": 1.0239040215764785,
+      "HOBBIES": 0.9973678862279485,
+      "HOUSEHOLD": 1.0029879719341968
+    },
+    {
+      "FOODS": 1.0263519363030187,
+      "HOBBIES": 0.991414749863291,
+      "HOUSEHOLD": 1.0018967180626732
+    },
+    {
+      "FOODS": 1.0350443667220526,
+      "HOBBIES": 0.9998739135817513,
+      "HOUSEHOLD": 1.007444763636147
+    },
+    {
+      "FOODS": 1.0473244542996922,
+      "HOBBIES": 0.9838068576357476,
+      "HOUSEHOLD": 1.0155379495060364
+    }
+  ],
+  "consensus_cat_scales": {
+    "FOODS": 1.035058287893209,
+    "HOBBIES": 0.9912057848121898,
+    "HOUSEHOLD": 1.0077016544767516
+  },
+  "causal_unreleased_zero_mask": true,
+  "best_single_wrmsse": 0.6284438109862365,
+  "reproducibility": {
+    "seed": 42,
+    "python_version": "3.12.16",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "packages": {
+      "numpy": "2.5.5",
+      "pandas": "3.1.1",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.18.1",
+      "lightgbm": "4.7.0",
+      "catboost": "1.2.10",
+      "xgboost": "3.5.0",
+      "optuna": "5.1.0",
+      "pandera": "0.37.1"
+    }
+  },
+  "cold_start_diagnostics": {
+    "recent_weeks_threshold": 8,
+    "max_allowed_ratio": 1.25,
+    "cold_recent_ratio_per_fold": {
+      "0": 0.7441428594130804,
+      "1": 0.6975943683772188,
+      "2": 0.8236490606583138,
+      "3": 0.8654059684583962,
+      "4": 0.7829235292483245
+    },
+    "unseen_in_train_ratio_per_fold": {
+      "0": 0.912024048108029,
+      "1": 0.8669752128682332,
+      "2": 0.819881068371469
+    },
+    "max_cold_recent_ratio": 0.8654059684583962,
+    "max_unseen_in_train_ratio": 0.912024048108029,
+    "cold_start_ok": true
+  },
+  "result_origin": "recomputed_ensemble_from_v2_filtered_oofs",
+  "legacy_val_wrmsse_mean": 0.6649700431616364,
+  "oof_sha256": "45c11a4e1e717881e1dd5d59c50f3cae831bd8a56cbb89a0847e0d98ade6d83f",
+  "fingerprint_algorithm": "sha256",
+  "input_oof_fingerprints": {
+    "E09_lightgbm_tuned": "c096d6823cf6ff336d2966b2501b5f8dd0558b0d9d248a9962c134ba027c184c",
+    "E06a_lightgbm_tweedie_12": "480e9b9fc59f0ece92bf0e55700c2598d8dfc993d983a48864fb12675fc5394d",
+    "E06b_lightgbm_poisson": "b4f31f15bfe733a5dd51c65575704ffe31f44719e4407d7e0f2ca2452ba62ae4",
+    "E05_lightgbm_tweedie": "6c2f5d80703ec7f889ebaa3f1171cf7cb1f0b31df28a84a743c3fb14e475fba1",
+    "E07_catboost": "c17ab8906ac59745d16acbab32cd3c8c7968f1e044c34e19744baac5a260063b",
+    "E08_xgboost": "c22addc35a9d9088e527cd834992b80b30b6784da4625dd47ad88f6d45ff3658"
+  }
+}

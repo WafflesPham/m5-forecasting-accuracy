@@ -1,0 +1,233 @@
+{
+  "exp_id": "E12",
+  "hypothesis": "LightGBM Tweedie neo goc origin o cap L9 (Store x Dept) + Damped Proportional Reconciliation L9->L12 qua Nested LOFO",
+  "model_name": "l9_lightgbm_reconciled",
+  "val_wrmsse_mean": 0.6195447077974255,
+  "val_wrmsse_std": 0.06036689887673444,
+  "fold_wrmsse": [
+    0.6324831166038916,
+    0.6644413815294009,
+    0.6628727304117598,
+    0.6362067207109293,
+    0.501719589731146
+  ],
+  "fold_level_wrmsse": {
+    "0": {
+      "1": 0.45298477177314567,
+      "2": 0.4976888239135037,
+      "3": 0.5337675444998531,
+      "4": 0.4715151892886569,
+      "5": 0.5417179220469982,
+      "6": 0.5504069912970238,
+      "7": 0.6135319115457188,
+      "8": 0.6076068494446609,
+      "9": 0.6647568091452158,
+      "10": 0.9194524204878831,
+      "11": 0.8856653656472597,
+      "12": 0.8507028001567802
+    },
+    "1": {
+      "1": 0.5138290875224272,
+      "2": 0.5406789537659412,
+      "3": 0.5721823724710629,
+      "4": 0.5689780767432104,
+      "5": 0.602122629691832,
+      "6": 0.5922793358707081,
+      "7": 0.6350886242415265,
+      "8": 0.6347594432302095,
+      "9": 0.6857371571962428,
+      "10": 0.9031688736633503,
+      "11": 0.8756155027287971,
+      "12": 0.8488565212275014
+    },
+    "2": {
+      "1": 0.48934498243629854,
+      "2": 0.5149023393067034,
+      "3": 0.5716764098246555,
+      "4": 0.5141389762727278,
+      "5": 0.5925499550424421,
+      "6": 0.5544216417496037,
+      "7": 0.6434781439207956,
+      "8": 0.6159485938252732,
+      "9": 0.7073178471362581,
+      "10": 0.9465007556608958,
+      "11": 0.9188623069495538,
+      "12": 0.8853308128159105
+    },
+    "3": {
+      "1": 0.40867980390268493,
+      "2": 0.4858253536891808,
+      "3": 0.5878354370810822,
+      "4": 0.4687919909385596,
+      "5": 0.5039293274067698,
+      "6": 0.5514902056912081,
+      "7": 0.592852835773483,
+      "8": 0.6627609919052362,
+      "9": 0.7103913666619636,
+      "10": 0.905479781136864,
+      "11": 0.8909606648260747,
+      "12": 0.865482889518044
+    },
+    "4": {
+      "1": 0.21762909839263253,
+      "2": 0.31599548471073924,
+      "3": 0.4257109990289326,
+      "4": 0.26713608640221087,
+      "5": 0.36116253488904515,
+      "6": 0.37835553495906316,
+      "7": 0.45686291298906356,
+      "8": 0.5005652309813138,
+      "9": 0.5694334771916456,
+      "10": 0.8410156108781538,
+      "11": 0.8460252058621825,
+      "12": 0.8407429004887694
+    }
+  },
+  "train_time_sec": 95.62,
+  "peak_ram_mb": 2410.1,
+  "min_pred": 0.0,
+  "oof_mean": 1.2846010234813507,
+  "all_preds_finite": true,
+  "decision": "keep",
+  "notes": "[v2:reconciled_with_v2_e08] raw_L9=0.6828 vs E08_v2_L9=0.6912; lams=[0.5, 0.5, 0.35, 0.4, 0.4]; legacy=0.659404->v2=0.619545",
+  "satisficing": {
+    "train_time_ok": true,
+    "ram_ok": true,
+    "non_negative_ok": true,
+    "all_passed": true
+  },
+  "oof_path": "models/v2_m5_guide_wrmsse/oof_e12_l9_reconciled.npy",
+  "meta_path": "models/v2_m5_guide_wrmsse/e12_l9_reconciled_meta.json",
+  "metric_version": "m5_guide_leading_zero_v2",
+  "structural_zero_version": "causal_release_price_gt0_v2",
+  "reconciliation_version": "l9_to_l12_masked_base_v2",
+  "oof_release_zero_audit": {
+    "compliant": true,
+    "n_unreleased_cells": 1065,
+    "n_unreleased_positive": 0,
+    "n_unreleased_nonzero": 0,
+    "max_unreleased_pred": 0.0,
+    "per_fold_positive": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "raw_oof_path": "models/v2_m5_guide_wrmsse/oof_e12_l9_raw.npy",
+  "model_files": [],
+  "l9_wrmsse_e08_sum": 0.691183,
+  "l9_wrmsse_e12_raw": 0.6828,
+  "l9_fold_wrmsse_e12_raw": [
+    0.68477,
+    0.711695,
+    0.710343,
+    0.719968,
+    0.587224
+  ],
+  "nested_lofo_lambdas_e08": [
+    0.5,
+    0.5,
+    0.35,
+    0.4,
+    0.4
+  ],
+  "clip_bounds": [
+    0.75,
+    1.25
+  ],
+  "best_iterations": [
+    272,
+    318,
+    600,
+    286,
+    244
+  ],
+  "fold_times_sec": [
+    14.67,
+    16.79,
+    26.86,
+    17.27,
+    15.37
+  ],
+  "feature_cols": [
+    "l9_group_id",
+    "store_id",
+    "dept_id",
+    "cat_id",
+    "state_id",
+    "wday",
+    "month",
+    "event_name_1",
+    "event_type_1",
+    "origin_roll_mean_7",
+    "origin_roll_mean_14",
+    "origin_roll_mean_28",
+    "origin_roll_mean_56",
+    "origin_roll_std_28",
+    "origin_trend_7_56",
+    "origin_trend_14_56",
+    "origin_same_wday_mean_4w",
+    "origin_same_wday_ratio",
+    "origin_yoy_lag_364",
+    "h",
+    "wday_sin",
+    "wday_cos",
+    "month_sin",
+    "month_cos",
+    "mday",
+    "is_weekend",
+    "snap_active",
+    "snap_foods",
+    "days_to_next_event",
+    "days_since_prev_event",
+    "active_skus",
+    "mean_price_ratio_vs_origin"
+  ],
+  "reference_wrmsse": 0.6284438109862365,
+  "cold_start_diagnostics": {
+    "recent_weeks_threshold": 8,
+    "max_allowed_ratio": 1.25,
+    "cold_recent_ratio_per_fold": {
+      "0": 0.7473041501676888,
+      "1": 0.6964894403216835,
+      "2": 0.8298076564986318,
+      "3": 0.8680093793037302,
+      "4": 0.7851039712750589
+    },
+    "unseen_in_train_ratio_per_fold": {
+      "0": 0.9219232953675774,
+      "1": 0.8610726384160761,
+      "2": 0.8141698417116356
+    },
+    "max_cold_recent_ratio": 0.8680093793037302,
+    "max_unseen_in_train_ratio": 0.9219232953675774,
+    "cold_start_ok": true
+  },
+  "reproducibility": {
+    "seed": 42,
+    "python_version": "3.12.16",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "packages": {
+      "numpy": "2.5.5",
+      "pandas": "3.1.1",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.18.1",
+      "lightgbm": "4.7.0",
+      "catboost": "1.2.10",
+      "xgboost": "3.5.0",
+      "optuna": "5.1.0",
+      "pandera": "0.37.1"
+    }
+  },
+  "result_origin": "recomputed_reconciliation_from_v2_e08_and_v1_raw_l9",
+  "legacy_val_wrmsse_mean": 0.6594043459737242,
+  "oof_sha256": "50e7b69eeaf60b2da31b78968fe2ab93af0d257465fc9b558bb92d34d035f2a0",
+  "fingerprint_algorithm": "sha256",
+  "raw_oof_sha256": "8ad6268fb667cdce559d41286074f5885a0bce4ebeeb67f833176272eca0f08e",
+  "input_oof_fingerprints": {
+    "base_e08": "c22addc35a9d9088e527cd834992b80b30b6784da4625dd47ad88f6d45ff3658"
+  }
+}
