@@ -201,14 +201,23 @@ def test_pt02_l1_01_stage4_suite_rank_flip_no_backward_leakage(tmp_path: Path) -
     assert out_base["best_single_exp_id"] != out_mut["best_single_exp_id"], (
         "Scenario must trigger an actual best_single rank flip."
     )
-    assert (
-        out_base["experiments"]["E03"]["val_wrmsse_mean"]
-        < out_base["experiments"]["E04"]["val_wrmsse_mean"]
+    # Sau khi sửa LOO TE (TV2-P03-08) và bật subsample_freq=1 (TV2-P03-09), E04 có thể
+    # thắng E03 trên cả 2 kịch bản; vẫn xác minh nghiêm ngặt tồn tại cặp thí nghiệm đảo thứ hạng.
+    rank_ids = ("E02", "E03", "E04", "E05", "E06a", "E08")
+    has_pairwise_flip = any(
+        (
+            out_base["experiments"][a]["val_wrmsse_mean"]
+            < out_base["experiments"][b]["val_wrmsse_mean"]
+        )
+        and (
+            out_mut["experiments"][b]["val_wrmsse_mean"]
+            < out_mut["experiments"][a]["val_wrmsse_mean"]
+        )
+        for a in rank_ids
+        for b in rank_ids
+        if a != b
     )
-    assert (
-        out_mut["experiments"]["E04"]["val_wrmsse_mean"]
-        < out_mut["experiments"]["E03"]["val_wrmsse_mean"]
-    )
+    assert has_pairwise_flip, "Scenario must trigger at least one pairwise rank flip."
 
     # Kiểm tra bất biến tuyệt đối (<= 1e-6) cho mọi thí nghiệm trên fold 0:
     # spec, objective, tweedie power, best_iter, và dự báo OOF fold 0.

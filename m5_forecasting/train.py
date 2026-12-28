@@ -152,7 +152,21 @@ RECONCILIATION_VERSION: str = "l9_to_l12_masked_base_v2"
 TEMPORAL_CV_PROTOCOL_VERSION: str = "strict_temporal_inner_val_v4"
 ENSEMBLE_SELECTION_VERSION: str = "strict_past_only_temporal_v4"
 L9_WEIGHT_WINDOW_VERSION: str = "causal_inner_train_split_w_v4"
+TREND_STOCKOUT_IMPL_VERSION: str = "in_window_triple_zero_v2"
+LOO_TE_IMPL_VERSION: str = "strict_loo_prior_v2"
 OOF_FINGERPRINT_ALGORITHM: str = "sha256"
+
+
+def _feature_impl_versions_for_spec(spec: Stage4FeatureSpec | None) -> dict[str, str]:
+    """Trả về phiên bản cài đặt đặc trưng Phần 03 chỉ cho các nhóm thực sự bật trong `spec`."""
+    if spec is None:
+        return {}
+    versions: dict[str, str] = {}
+    if spec.use_trend_stockout_features:
+        versions["trend_stockout_impl_version"] = TREND_STOCKOUT_IMPL_VERSION
+    if spec.use_loo_te:
+        versions["loo_te_impl_version"] = LOO_TE_IMPL_VERSION
+    return versions
 
 
 def _split_outer_train_inner_val(
@@ -1301,10 +1315,58 @@ def _resolve_stage3_config(
     )
 
 
+def _resolve_lgb_bagging_params(lgb_cfg: Mapping[str, Any]) -> tuple[float, int]:
+    """Chuẩn hóa cặp `(subsample, subsample_freq)` và kiểm tra mâu thuẫn alias LightGBM."""
+    has_sub = "subsample" in lgb_cfg and lgb_cfg["subsample"] is not None
+    has_bf = "bagging_fraction" in lgb_cfg and lgb_cfg["bagging_fraction"] is not None
+    if has_sub and has_bf:
+        sub_v = float(lgb_cfg["subsample"])
+        bf_v = float(lgb_cfg["bagging_fraction"])
+        if abs(sub_v - bf_v) > 1e-12:
+            raise ValueError(
+                f"Conflicting LightGBM row-subsampling aliases: "
+                f"subsample={sub_v} vs bagging_fraction={bf_v}"
+            )
+        subsample = sub_v
+    elif has_sub:
+        subsample = float(lgb_cfg["subsample"])
+    elif has_bf:
+        subsample = float(lgb_cfg["bagging_fraction"])
+    else:
+        subsample = 0.8
+
+    has_sf = "subsample_freq" in lgb_cfg and lgb_cfg["subsample_freq"] is not None
+    has_freq = "bagging_freq" in lgb_cfg and lgb_cfg["bagging_freq"] is not None
+    if has_sf and has_freq:
+        sf_v = int(lgb_cfg["subsample_freq"])
+        freq_v = int(lgb_cfg["bagging_freq"])
+        if sf_v != freq_v:
+            raise ValueError(
+                f"Conflicting LightGBM bagging-frequency aliases: "
+                f"subsample_freq={sf_v} vs bagging_freq={freq_v}"
+            )
+        subsample_freq = sf_v
+    elif has_sf:
+        subsample_freq = int(lgb_cfg["subsample_freq"])
+    elif has_freq:
+        subsample_freq = int(lgb_cfg["bagging_freq"])
+    else:
+        # Mặc định kích hoạt bagging mỗi vòng khi subsample < 1.0, tắt khi subsample >= 1.0.
+        subsample_freq = 1 if subsample < 1.0 else 0
+
+    # Trong LightGBM, khi subsample >= 1.0 (100% số hàng) việc lấy mẫu hàng không hoạt động;
+    # chuẩn hóa subsample_freq = 0 để ghi đè `subsample: 1.0` trên baseline.yaml đồng nhất ngữ cảnh.
+    if subsample >= 1.0:
+        subsample_freq = 0
+
+    return subsample, subsample_freq
+
+
 def _build_lgb_train_params(lgb_cfg: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
     """Chuẩn hóa từ điển tham số LightGBM tất định từ `configs/baseline.yaml`."""
     n_estimators = int(lgb_cfg.get("n_estimators", 1000))
     early_stopping_rounds = int(lgb_cfg.get("early_stopping_rounds", 50))
+    subsample, subsample_freq = _resolve_lgb_bagging_params(lgb_cfg)
     params: dict[str, Any] = {
         "objective": str(lgb_cfg.get("objective", "tweedie")),
         "tweedie_variance_power": float(lgb_cfg.get("tweedie_variance_power", 1.1)),
@@ -1312,7 +1374,8 @@ def _build_lgb_train_params(lgb_cfg: dict[str, Any]) -> tuple[dict[str, Any], in
         "learning_rate": float(lgb_cfg.get("learning_rate", 0.05)),
         "num_leaves": int(lgb_cfg.get("num_leaves", 63)),
         "min_child_samples": int(lgb_cfg.get("min_child_samples", 50)),
-        "subsample": float(lgb_cfg.get("subsample", 0.8)),
+        "subsample": subsample,
+        "subsample_freq": subsample_freq,
         "colsample_bytree": float(lgb_cfg.get("colsample_bytree", 0.8)),
         "random_state": int(lgb_cfg.get("random_state", DEFAULT_SEED)),
         "data_random_seed": int(lgb_cfg.get("data_random_seed", DEFAULT_SEED)),
@@ -2860,15 +2923,24 @@ def compute_causal_trend_stockout_2d(
         np.nan,
     ).astype(np.float32)
 
-    # Độ dài chuỗi ngày 0 liên tiếp nhân quả trên `base_shifted` và max trong cửa sổ 28 ngày.
-    cur_run = np.zeros(n_series, dtype=np.int16)
-    zrun = np.zeros((n_series, n_days), dtype=np.int16)
+    # Kiểm tra chuỗi 3 ngày 0 liên tiếp nằm HOÀN TOÀN trong cửa sổ 28 ngày [t-27..t] (TV2-P03-06).
+    # Chuỗi 3 ngày kết thúc tại u nằm trọn trong [t-27..t] khi và chỉ khi u in [t-25..t] (26 ô).
+    # Lưu ý: NaN == 0.0 là False nên NaN không bị coi là doanh số 0 và luôn ngắt chuỗi.
     is_zero_bool = base_shifted == 0.0
-    for col in range(n_days):
-        cur_run = np.where(is_zero_bool[:, col], cur_run + 1, 0)
-        zrun[:, col] = cur_run
-    max_zero_run_28 = _causal_rolling_max(zrun.astype(np.float32), window=28)
-    del zrun, is_zero_bool
+    triple_zero = np.zeros((n_series, n_days), dtype=np.uint8)
+    if n_days >= 3:
+        triple_zero[:, 2:] = (
+            is_zero_bool[:, :-2] & is_zero_bool[:, 1:-1] & is_zero_bool[:, 2:]
+        )
+    del is_zero_bool
+
+    w_end = 26  # 28 - 3 + 1 vị trí kết thúc hợp lệ trong cửa sổ 28 ngày.
+    cs_triple = np.cumsum(triple_zero, axis=1, dtype=np.int32)
+    del triple_zero
+    has_triple_zero_28 = cs_triple > 0
+    if w_end < n_days:
+        has_triple_zero_28[:, w_end:] = (cs_triple[:, w_end:] - cs_triple[:, :-w_end]) > 0
+    del cs_triple
 
     is_zero_shifted = np.where(
         np.isnan(base_shifted),
@@ -2879,12 +2951,12 @@ def compute_causal_trend_stockout_2d(
     del is_zero_shifted
     suspected_stockout_28 = np.where(
         np.isfinite(rm56)
-        & (max_zero_run_28 >= 3.0)
+        & has_triple_zero_28
         & ((rm56 >= 3.0) | ((rm56 >= 1.0) & (zero_rate_56 <= 0.3))),
         1.0,
         0.0,
     ).astype(np.float32)
-    del max_zero_run_28, zero_rate_56
+    del has_triple_zero_28, zero_rate_56
 
     # Trung bình doanh số chỉ tính trên các ngày bán > 0 trong cửa sổ 28 ngày nhân quả.
     pos_mask = (~np.isnan(base_shifted)) & (base_shifted > 0.0)
@@ -3137,16 +3209,24 @@ def compute_in_fold_loo_te(
     g_sums = np.bincount(g_tr, weights=y_tr, minlength=n_g).astype(np.float64)
     g_cnts = np.bincount(g_tr, minlength=n_g).astype(np.float64)
 
-    # Train: Leave-One-Out trừ đúng y_i của dòng hiện tại để chặn tự rò rỉ (L1.2).
-    row_sums = g_sums[g_tr]
-    row_cnts = g_cnts[g_tr]
-    loo_denom = (row_cnts - 1.0) + smoothing
-    safe_loo_denom = np.where(loo_denom > 0.0, loo_denom, 1.0)
-    te_tr = np.where(
-        (row_cnts <= 1.0) | (loo_denom <= 0.0),
-        global_mean,
-        ((row_sums - y_tr) + smoothing * global_mean) / safe_loo_denom,
-    ).astype(np.float32)
+    # Train: LOO trừ đúng y_i khỏi cả thống kê nhóm lẫn prior toàn cục mu[-i] (TV2-P03-08).
+    n_rows = len(y_tr)
+    if n_rows <= 1:
+        # Với N = 1 không còn dòng nào khác nên dùng hằng số dự phòng 0.0 độc lập với y[0].
+        te_tr = np.zeros(n_rows, dtype=np.float32)
+    else:
+        total_sum = float(np.sum(y_tr))
+        mu_minus_i = (total_sum - y_tr) / float(n_rows - 1)
+        row_sums = g_sums[g_tr]
+        row_cnts = g_cnts[g_tr]
+        loo_denom = (row_cnts - 1.0) + smoothing
+        invalid_mask = (row_cnts <= 1.0) | (loo_denom <= 0.0)
+        safe_loo_denom = np.where(invalid_mask, 1.0, loo_denom)
+        te_tr = np.where(
+            invalid_mask,
+            mu_minus_i,
+            ((row_sums - y_tr) + smoothing * mu_minus_i) / safe_loo_denom,
+        ).astype(np.float32)
 
     # Val: dùng thống kê đầy đủ của Train fold; nhóm chưa thấy (cnt==0 hoặc g<0) -> global_mean.
     val_denom = g_cnts + smoothing
@@ -3922,6 +4002,7 @@ def _compute_runner_fold_fingerprints(
             STRUCTURAL_ZERO_RULE_VERSION if enforce_release_zero_mask else "disabled"
         ),
         "stage4_selection_protocol_version": STAGE4_SELECTION_PROTOCOL_VERSION,
+        **_feature_impl_versions_for_spec(spec),
     }
     feat_cfg = {
         "lags": list(store.lags),
@@ -3990,6 +4071,14 @@ def run_lgbm_experiment(
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
 
     params = dict(lgb_params)
+    if any(
+        k in params for k in ("subsample", "bagging_fraction", "subsample_freq", "bagging_freq")
+    ):
+        res_sub, res_sf = _resolve_lgb_bagging_params(params)
+        params.pop("bagging_fraction", None)
+        params.pop("bagging_freq", None)
+        params["subsample"] = res_sub
+        params["subsample_freq"] = res_sf
     params.setdefault("metric", "rmse")
     params.setdefault("random_state", seed)
     params.setdefault("data_random_seed", seed)
@@ -9654,6 +9743,7 @@ def run_stage4_suite(
     )
 
     lgb_ab = dict(s4_cfg.get("lgbm_ablation", {}))
+    ab_subsample, ab_subsample_freq = _resolve_lgb_bagging_params(lgb_ab)
     base_lgb_params: dict[str, Any] = {
         "objective": "tweedie",
         "tweedie_variance_power": 1.1,
@@ -9661,7 +9751,8 @@ def run_stage4_suite(
         "learning_rate": float(lgb_ab.get("learning_rate", 0.05)),
         "num_leaves": int(lgb_ab.get("num_leaves", 63)),
         "min_child_samples": int(lgb_ab.get("min_child_samples", 50)),
-        "subsample": float(lgb_ab.get("subsample", 0.8)),
+        "subsample": ab_subsample,
+        "subsample_freq": ab_subsample_freq,
         "colsample_bytree": float(lgb_ab.get("colsample_bytree", 0.8)),
         "random_state": seed,
         "data_random_seed": seed,
@@ -9887,6 +9978,7 @@ def run_stage4_suite(
             "cv_protocol_version": TEMPORAL_CV_PROTOCOL_VERSION,
             "structural_zero_version": STRUCTURAL_ZERO_RULE_VERSION,
             "stage4_selection_protocol_version": STAGE4_SELECTION_PROTOCOL_VERSION,
+            **_feature_impl_versions_for_spec(feature_spec),
         }
         if require_rec:
             p_vers["reconciliation_version"] = RECONCILIATION_VERSION

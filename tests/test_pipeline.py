@@ -271,12 +271,14 @@ def test_in_fold_target_encoder_loo_and_unseen_serving_behavior() -> None:
     global_mean = 40.0  # (10 + 20 + 30 + 100) / 4
     assert enc.global_mean_ == pytest.approx(global_mean)
 
-    # Dòng 0 (A, S1, `sales=10`): tổng LOO = 20+30 = 50, `count-1` = 2 -> (50 + 2*40)/(2+2) = 32.5.
-    assert train_encoded.loc[0, "te_sales"] == pytest.approx(32.5)
-    # Dòng 2 (A, S1, `sales=30`): tổng LOO = 10+20 = 30, `count-1` = 2 -> (30 + 2*40)/(2+2) = 27.5.
-    assert train_encoded.loc[2, "te_sales"] == pytest.approx(27.5)
-    # Dòng 3 (B, S1, `count=1`): lùi về `global_mean_=40.0` để tránh tự rò rỉ nhãn `100.0`.
-    assert train_encoded.loc[3, "te_sales"] == pytest.approx(global_mean)
+    # Dòng 0 (A, S1, `sales=10`): mu[-0] = (20+30+100)/3 = 50.0; tổng LOO = 50, `count-1` = 2
+    # -> (50 + 2*50)/(2+2) = 37.5 (TV2-P03-08: loại y[i] khỏi cả thống kê nhóm lẫn prior).
+    assert train_encoded.loc[0, "te_sales"] == pytest.approx(37.5)
+    # Dòng 2 (A, S1, `sales=30`): mu[-2] = (10+20+100)/3 = 130/3; tổng LOO = 30, `count-1` = 2
+    # -> (30 + 2*(130/3))/(2+2) = 350/12.
+    assert train_encoded.loc[2, "te_sales"] == pytest.approx(350.0 / 12.0)
+    # Dòng 3 (B, S1, `count=1`): lùi về mu[-3] = (10+20+30)/3 = 20.0 (không rò rỉ nhãn `100.0`).
+    assert train_encoded.loc[3, "te_sales"] == pytest.approx(20.0)
 
     # Nhánh suy luận không có cột mục tiêu `target_col` và chứa nhóm chưa từng thấy (`UNSEEN`).
     serve_df = pd.DataFrame(

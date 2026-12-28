@@ -786,6 +786,7 @@ def _stamp_v4_mock_context_fingerprints(
     ab_cfg = dict(s4_cfg.get("lgbm_ablation", {}))
     ab_n_est = int(ab_cfg.get("n_estimators", 200))
     ab_es = int(ab_cfg.get("early_stopping_rounds", 50))
+    ab_sub, ab_sf = train_mod._resolve_lgb_bagging_params(ab_cfg)
     base_lgb_params = {
         "objective": "tweedie",
         "tweedie_variance_power": 1.1,
@@ -793,7 +794,8 @@ def _stamp_v4_mock_context_fingerprints(
         "learning_rate": float(ab_cfg.get("learning_rate", 0.05)),
         "num_leaves": int(ab_cfg.get("num_leaves", 63)),
         "min_child_samples": int(ab_cfg.get("min_child_samples", 50)),
-        "subsample": float(ab_cfg.get("subsample", 0.8)),
+        "subsample": ab_sub,
+        "subsample_freq": ab_sf,
         "colsample_bytree": float(ab_cfg.get("colsample_bytree", 0.8)),
         "random_state": seed,
         "data_random_seed": seed,
@@ -851,6 +853,7 @@ def _stamp_v4_mock_context_fingerprints(
             "cv_protocol_version": train_mod.TEMPORAL_CV_PROTOCOL_VERSION,
             "structural_zero_version": train_mod.STRUCTURAL_ZERO_RULE_VERSION,
             "stage4_selection_protocol_version": STAGE4_SELECTION_PROTOCOL_VERSION,
+            **train_mod._feature_impl_versions_for_spec(spec),
         }
         if rec:
             pv["reconciliation_version"] = train_mod.RECONCILIATION_VERSION

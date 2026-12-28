@@ -63,18 +63,37 @@ class CausalLagRollingTransformer(BaseEstimator, TransformerMixin):
         if any(w < 1 for w in self.rolling_windows):
             raise ValueError("All rolling_windows must be >= 1")
 
+    def _required_history_len(self) -> int:
+        """Tính số bước lịch sử cần lưu theo từng chuỗi từ `lags`, `min_lag`, `rolling_windows`."""
+        max_lag_lookback = max(self.lags)
+        max_roll_lookback = (
+            self.min_lag + max(self.rolling_windows) - 1
+            if self.rolling_windows
+            else self.min_lag
+        )
+        return int(max(max_lag_lookback, max_roll_lookback))
+
+    def _check_no_duplicate_keys(self, df: pd.DataFrame, stage: str) -> None:
+        """Từ chối khóa `(group_cols, time_col)` trùng để tránh phép dịch phụ thuộc thứ tự dòng."""
+        key_cols = [*self.group_cols, self.time_col]
+        if df.duplicated(subset=key_cols).any():
+            raise ValueError(
+                f"Duplicate ({', '.join(key_cols)}) keys detected in "
+                f"CausalLagRollingTransformer.{stage}; each group/time point must be unique."
+            )
+
     def fit(self, X: pd.DataFrame, y: Any = None) -> CausalLagRollingTransformer:
-        """Kiểm tra ràng buộc `lag` nhân quả và các cột đầu vào bắt buộc.
+        """Kiểm tra ràng buộc `lag` nhân quả và lưu đuôi lịch sử cần thiết theo từng chuỗi.
 
         Tham số:
-            X: Bảng dữ liệu huấn luyện cần kiểm tra schema.
+            X: Bảng dữ liệu huấn luyện chứa `group_cols`, `time_col` và `target_col`.
             y: Tham số tương thích chuẩn scikit-learn (không sử dụng).
 
         Trả về:
-            Chính đối tượng đã đánh dấu `is_fitted_ = True`.
+            Chính đối tượng đã lưu `history_df_`, `history_len_` và `is_fitted_ = True`.
 
         Ngoại lệ:
-            ValueError: Nếu vi phạm tham số nhân quả hoặc thiếu cột bắt buộc.
+            ValueError: Nếu vi phạm tham số nhân quả, thiếu cột bắt buộc hoặc trùng khóa thời gian.
         """
         _ = y
         self._validate_params()
@@ -82,63 +101,198 @@ class CausalLagRollingTransformer(BaseEstimator, TransformerMixin):
         missing = [col for col in required if col not in X.columns]
         if missing:
             raise ValueError(f"Missing required column(s): {missing}")
+        self._check_no_duplicate_keys(X, stage="fit")
+
+        history_len = self._required_history_len()
+        self.history_len_: int = history_len
+
+        if len(X) == 0:
+            self.history_df_ = X[required].iloc[:0].copy().reset_index(drop=True)
+        else:
+            sort_cols = [*self.group_cols, self.time_col]
+            sorted_hist = X[required].sort_values(sort_cols, kind="mergesort")
+            self.history_df_ = (
+                sorted_hist.groupby(
+                    list(self.group_cols), sort=False, group_keys=False, observed=True
+                )
+                .tail(history_len)
+                .reset_index(drop=True)
+            )
         self.is_fitted_ = True
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        """Bổ sung cột `lag` và `roll_mean`/`roll_std` nhân quả, giữ nguyên thứ tự dòng gốc.
+        """Bổ sung cột `lag` và `roll_mean`/`roll_std` nhân quả, nối lịch sử khi tách riêng.
+
+        Nếu `X` bắt đầu sau đuôi lịch sử đã fit, phần lịch sử có `time_col < min(X[time_col])`
+        của từng chuỗi sẽ được ghép phía trước trước khi tính lag/rolling, sau đó chỉ trả lại
+        đúng các dòng của `X` với thứ tự và index gốc (không nhân đôi biên, không thay đổi state).
 
         Tham số:
-            X: Bảng dữ liệu đầu vào chứa `group_cols`, `time_col` và `target_col`.
+            X: Bảng dữ liệu đầu vào chứa `group_cols`, `time_col` (cột `target_col` tùy chọn khi
+                biến đổi dữ liệu tương lai chưa có nhãn).
 
         Trả về:
             Bản sao `DataFrame` đã thêm đặc trưng `lag_*`, `roll_mean_*`, `roll_std_*`.
 
         Ngoại lệ:
             NotFittedError: Nếu transformer chưa được gọi `fit`.
-            ValueError: Nếu tham số không hợp lệ hoặc thiếu cột bắt buộc.
+            ValueError: Nếu tham số không hợp lệ, thiếu cột bắt buộc hoặc trùng khóa thời gian.
         """
-        check_is_fitted(self)
+        check_is_fitted(self, ["is_fitted_", "history_df_", "history_len_"])
         self._validate_params()
-        required = [*self.group_cols, self.time_col, self.target_col]
+        required = [*self.group_cols, self.time_col]
         missing = [col for col in required if col not in X.columns]
         if missing:
             raise ValueError(f"Missing required column(s): {missing}")
 
+        feat_cols: list[str] = [f"lag_{lag}" for lag in self.lags]
+        for window in self.rolling_windows:
+            feat_cols.append(f"roll_mean_{window}")
+            feat_cols.append(f"roll_std_{window}")
+
         out = X.copy()
-        # Lưu vị trí gốc và sắp xếp ổn định bằng mergesort để bảo đảm xác định và khớp nhãn y.
-        out["__orig_pos__"] = np.arange(len(out), dtype=np.int64)
+        if len(out) == 0:
+            for col in feat_cols:
+                out[col] = pd.Series(dtype=np.float64, index=out.index)
+            return out
+
+        self._check_no_duplicate_keys(X, stage="transform")
+
+        # Chuẩn bị bảng làm việc gọn cho input (hỗ trợ cả trường hợp không có cột target_col).
+        input_work = X[required].copy().reset_index(drop=True)
+        if self.target_col in X.columns:
+            input_work["__target__"] = X[self.target_col].to_numpy(dtype=np.float64)
+        else:
+            input_work["__target__"] = np.nan
+        input_work["__orig_pos__"] = np.arange(len(X), dtype=np.int64)
+
+        # Nối lịch sử từ fit có time_col < min_t_in_X[group] để tránh nhân đôi khi transform(train)
+        # hoặc khi caller đã ghép sẵn một phần lịch sử với kỳ dự báo. Nếu input có dòng chồng lấn
+        # thời gian với lịch sử nhưng thiếu target (NaN), điền lại giá trị đã biết từ history_df_.
+        frames_to_concat: list[pd.DataFrame] = []
+        if len(self.history_df_) > 0:
+            group_list = list(self.group_cols)
+            if input_work["__target__"].isna().any():
+                hist_lookup = self.history_df_[
+                    [*group_list, self.time_col, self.target_col]
+                ].rename(columns={self.target_col: "__hist_target__"})
+                input_filled = input_work.merge(
+                    hist_lookup, on=[*group_list, self.time_col], how="left"
+                )
+                input_work["__target__"] = input_filled["__target__"].fillna(
+                    input_filled["__hist_target__"]
+                )
+
+            min_t_df = (
+                input_work.groupby(group_list, sort=False, observed=True)[self.time_col]
+                .min()
+                .rename("__min_t__")
+                .reset_index()
+            )
+            hist_merged = self.history_df_.merge(min_t_df, on=group_list, how="inner")
+            keep_mask = hist_merged[self.time_col] < hist_merged["__min_t__"]
+            # Bỏ lịch sử quá cũ vượt quá history_len_ trước min_t để tránh trải lưới gây tốn RAM
+            # khi tồn tại khoảng trống cực lớn giữa lịch sử và input.
+            if pd.api.types.is_integer_dtype(hist_merged[self.time_col]):
+                keep_mask = keep_mask & (
+                    (hist_merged["__min_t__"] - hist_merged[self.time_col]) <= self.history_len_
+                )
+            elif pd.api.types.is_datetime64_any_dtype(hist_merged[self.time_col]):
+                td = hist_merged["__min_t__"] - hist_merged[self.time_col]
+                if len(td) > 0 and (td % pd.Timedelta(days=1) == pd.Timedelta(0)).all():
+                    keep_mask = keep_mask & (td <= pd.Timedelta(days=self.history_len_))
+            hist_kept = hist_merged[keep_mask]
+            if len(hist_kept) > 0:
+                hist_work = hist_kept[required].copy().reset_index(drop=True)
+                hist_work["__target__"] = hist_kept[self.target_col].to_numpy(dtype=np.float64)
+                hist_work["__orig_pos__"] = np.int64(-1)
+                frames_to_concat.append(hist_work)
+        frames_to_concat.append(input_work)
+
         sort_cols = [*self.group_cols, self.time_col]
-        sorted_df = out.sort_values(sort_cols, kind="mergesort")
+        combined = pd.concat(frames_to_concat, ignore_index=True).sort_values(
+            sort_cols, kind="mergesort"
+        )
+
+        # Nếu time_col là số nguyên hoặc datetime theo ngày và có khoảng trống ngày, trải lại lưới
+        # ngày liên tục để `shift(lag)` đúng theo đơn vị thời gian thực (không dịch nhầm hàng kề).
+        is_int_time = pd.api.types.is_integer_dtype(combined[self.time_col])
+        is_dt_time = pd.api.types.is_datetime64_any_dtype(combined[self.time_col])
+        if is_int_time or is_dt_time:
+            g_keys_check = [combined[col] for col in self.group_cols]
+            t_diffs = (
+                combined[self.time_col]
+                .groupby(g_keys_check, sort=False, observed=True)
+                .diff()
+                .dropna()
+            )
+            need_int_grid = is_int_time and len(t_diffs) > 0 and bool((t_diffs != 1).any())
+            need_dt_grid = (
+                is_dt_time
+                and len(t_diffs) > 0
+                and bool((t_diffs % pd.Timedelta(days=1) == pd.Timedelta(0)).all())
+                and bool((t_diffs > pd.Timedelta(days=1)).any())
+            )
+            if need_int_grid or need_dt_grid:
+                reindexed_parts: list[pd.DataFrame] = []
+                for g_vals, grp in combined.groupby(
+                    list(self.group_cols), sort=False, observed=True
+                ):
+                    if need_int_grid:
+                        t_min = int(grp[self.time_col].min())
+                        t_max = int(grp[self.time_col].max())
+                        grid_vals: Any = np.arange(t_min, t_max + 1, dtype=np.int64)
+                    else:
+                        grid_vals = pd.date_range(
+                            grp[self.time_col].min(), grp[self.time_col].max(), freq="D"
+                        )
+                    full_grid = pd.DataFrame({self.time_col: grid_vals})
+                    if len(self.group_cols) == 1:
+                        g_tuple = (g_vals[0] if isinstance(g_vals, tuple) else g_vals,)
+                    else:
+                        g_tuple = tuple(g_vals)
+                    for col_name, g_val in zip(self.group_cols, g_tuple):
+                        full_grid[col_name] = g_val
+                    merged_g = full_grid.merge(
+                        grp[[self.time_col, "__target__", "__orig_pos__"]],
+                        on=self.time_col,
+                        how="left",
+                    )
+                    merged_g["__orig_pos__"] = merged_g["__orig_pos__"].fillna(-1).astype(np.int64)
+                    reindexed_parts.append(merged_g)
+                combined = pd.concat(reindexed_parts, ignore_index=True)
 
         # Bắt buộc groupby theo định danh chuỗi trước khi shift để chống rò rỉ chéo (L3.2).
-        group_keys = [sorted_df[col] for col in self.group_cols]
-        grouped_target = sorted_df[self.target_col].groupby(group_keys, sort=False)
+        group_keys = [combined[col] for col in self.group_cols]
+        grouped_target = combined["__target__"].groupby(group_keys, sort=False, observed=True)
 
         for lag in self.lags:
-            sorted_df[f"lag_{lag}"] = grouped_target.shift(lag)
+            combined[f"lag_{lag}"] = grouped_target.shift(lag)
 
         # Dịch trước min_lag rồi mới rolling để thống kê chỉ nhìn từ t - min_lag về trước (L3.1).
         base_shifted = grouped_target.shift(self.min_lag)
-        shifted_grouped = base_shifted.groupby(group_keys, sort=False)
+        shifted_grouped = base_shifted.groupby(group_keys, sort=False, observed=True)
         for window in self.rolling_windows:
             rolled = shifted_grouped.rolling(window=window, min_periods=1)
-            sorted_df[f"roll_mean_{window}"] = rolled.mean().reset_index(
+            combined[f"roll_mean_{window}"] = rolled.mean().reset_index(
                 level=list(range(len(self.group_cols))), drop=True
             )
             # Dùng ddof=0 và fillna(0.0) vì cửa sổ 1 phần tử có std không xác định.
-            sorted_df[f"roll_std_{window}"] = (
+            combined[f"roll_std_{window}"] = (
                 rolled.std(ddof=0)
                 .reset_index(level=list(range(len(self.group_cols))), drop=True)
                 .fillna(0.0)
             )
 
-        # Khôi phục đúng thứ tự dòng và index gốc để không lệch hàng ở bước sau của Pipeline.
-        restored = sorted_df.sort_values("__orig_pos__", kind="mergesort").drop(
-            columns=["__orig_pos__"]
+        # Chỉ giữ lại các dòng thuộc input `X` và khôi phục đúng thứ tự dòng & index gốc.
+        input_only = combined[combined["__orig_pos__"] >= 0].sort_values(
+            "__orig_pos__", kind="mergesort"
         )
-        restored.index = X.index
-        return restored
+        for col in feat_cols:
+            out[col] = input_only[col].to_numpy(dtype=np.float64)
+        out.index = X.index
+        return out
 
 
 class InFoldTargetEncoder(BaseEstimator, TransformerMixin):
@@ -287,20 +441,26 @@ class InFoldTargetEncoder(BaseEstimator, TransformerMixin):
         sums = keys.map(self.group_sums_).to_numpy(dtype=np.float64)
         counts = keys.map(self.group_counts_).to_numpy(dtype=np.float64)
 
-        # Trừ chính y_i (Leave-One-Out) để chống rò rỉ tự mục tiêu trên tập train (L1.2).
-        loo_counts = counts - 1.0
-        loo_sums = sums - target
-        denom = loo_counts + self.smoothing
+        # Trừ chính y_i khỏi CẢ thống kê nhóm lẫn prior toàn cục mu[-i] (TV2-P03-08 / L1.2).
+        n_rows = len(target)
+        if n_rows <= 1:
+            # Với N = 1 không còn dòng nào khác nên dùng hằng số dự phòng 0.0 độc lập với nhãn y[0].
+            loo_values = np.zeros(n_rows, dtype=np.float64)
+        else:
+            total_sum = float(np.sum(target))
+            mu_minus_i = (total_sum - target) / float(n_rows - 1)
+            loo_counts = counts - 1.0
+            loo_sums = sums - target
+            denom = loo_counts + self.smoothing
 
-        # Nhóm chỉ có 1 mẫu sau khi trừ chính nó không còn dữ liệu nền nên quay về
-        # global_mean_ (đồng thời tránh chia 0 / RuntimeWarning khi smoothing == 0).
-        invalid_mask = (counts <= 1.0) | (denom <= 0.0)
-        safe_denom = np.where(invalid_mask, 1.0, denom)
-        loo_values = np.where(
-            invalid_mask,
-            self.global_mean_,
-            (loo_sums + self.smoothing * self.global_mean_) / safe_denom,
-        )
+            # Nhóm singleton (counts <= 1) hoặc mẫu số <= 0 lùi về mu_minus_i (không chứa y_i).
+            invalid_mask = (counts <= 1.0) | (denom <= 0.0)
+            safe_denom = np.where(invalid_mask, 1.0, denom)
+            loo_values = np.where(
+                invalid_mask,
+                mu_minus_i,
+                (loo_sums + self.smoothing * mu_minus_i) / safe_denom,
+            )
 
         out = X.copy()
         out[self.output_col] = loo_values.astype(float)

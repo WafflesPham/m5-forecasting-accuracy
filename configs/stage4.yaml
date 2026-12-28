@@ -29,6 +29,7 @@ stage4:
     num_leaves: 63
     min_child_samples: 50
     subsample: 0.8
+    subsample_freq: 1
     colsample_bytree: 0.8
     deterministic: true
     force_col_wise: true

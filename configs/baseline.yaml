@@ -14,6 +14,7 @@ baseline:
     num_leaves: 63
     min_child_samples: 50
     subsample: 0.8
+    subsample_freq: 1
     colsample_bytree: 0.8
     n_estimators: 1000
     early_stopping_rounds: 50
