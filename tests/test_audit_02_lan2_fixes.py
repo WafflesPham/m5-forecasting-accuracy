@@ -30,6 +30,7 @@ from m5_forecasting.train import (
     Stage4FeatureStore,
     build_l9_origin_dataset,
     build_price_matrix,
+    run_e00_seasonal_naive,
     run_e01_lightgbm_baseline,
     run_optuna_lgbm_experiment,
     run_stage4_suite,
@@ -100,6 +101,25 @@ def _run_real_e01(
         sales,
         price,
         E01FeatureBuilder(df, cal, price, days),
+        M5HierarchyMatrixEvaluator(df),
+        splits,
+        cfg,
+        paths,
+    )
+
+
+def _run_real_e00(
+    paths: M5Paths, cfg: dict[str, Any], splits: list[dict[str, Any]]
+) -> dict[str, Any]:
+    cal = pd.read_csv(paths.raw_data_dir / "calendar.csv")
+    prices = pd.read_csv(paths.raw_data_dir / "sell_prices.csv")
+    df = pd.read_csv(paths.raw_data_dir / "sales_train_validation.csv")
+    days = [f"d_{d}" for d in range(1, 66)]
+    sales = df[days].to_numpy(dtype=np.float32)
+    price = build_price_matrix(df, cal, prices, days)
+    return run_e00_seasonal_naive(
+        sales,
+        price,
         M5HierarchyMatrixEvaluator(df),
         splits,
         cfg,
@@ -731,8 +751,9 @@ def test_pt02_l2_03_rescore_cold_start_diagnostics_and_e11_notes_sync(tmp_path: 
     """Chấm lại không gắn thừa cold_start cho E02, cập nhật đúng notes E11 và xóa khi mất E00."""
     paths, cfg, splits = _setup_lan2_workspace(tmp_path / "ws_cs_rescore")
     _run_real_e01(paths, cfg, splits)
-    e00_p = paths.models_dir / "oof_e00_seasonal_naive_7.npy"
-    np.save(e00_p, np.full((2, 4, 5), 1.0, dtype=np.float32))
+    e00_res = _run_real_e00(paths, cfg, splits)
+    e00_p = Path(e00_res["oof_path"])
+    e00_meta_p = Path(e00_res["meta_path"])
 
     ids = ["E02", "E03", "E04", "E05", "E06a", "E08", "E10", "E11"]
     orig = run_stage4_suite(paths=paths, config=cfg, experiments=ids)["experiments"]
@@ -750,8 +771,9 @@ def test_pt02_l2_03_rescore_cold_start_diagnostics_and_e11_notes_sync(tmp_path: 
     assert hot["E11"]["notes"] == fresh["E11"]["notes"]
     assert hot["E10"]["notes"] == fresh["E10"]["notes"]
 
-    # Gỡ E00 OOF rồi đổi nhãn -> xóa cold_start cũ thay vì giữ số đo cũ sau khi đổi nhãn.
+    # Gỡ E00 OOF + metadata rồi đổi nhãn -> xóa cold_start cũ thay vì giữ số đo cũ sau khi đổi nhãn.
     e00_p.unlink()
+    e00_meta_p.unlink()
     df[[f"d_{d}" for d in range(61, 66)]] = 1
     df.to_csv(sales_path, index=False)
     hot2 = run_stage4_suite(paths=paths, config=cfg, experiments=ids)["experiments"]
@@ -760,6 +782,23 @@ def test_pt02_l2_03_rescore_cold_start_diagnostics_and_e11_notes_sync(tmp_path: 
     assert "cold_start_diagnostics" not in hot2["E11"]
     assert hot2["E10"]["notes"] == fresh2["E10"]["notes"]
     assert hot2["E11"]["notes"] == fresh2["E11"]["notes"]
+
+
+def test_pt02_l2_03_bare_e00_oof_without_meta_not_measured(tmp_path: Path) -> None:
+    """File oof_e00_seasonal_naive_7.npy trần thiếu meta phải trả về NOT_MEASURED."""
+    paths, cfg, splits = _setup_lan2_workspace(tmp_path / "ws_bare_e00")
+    _run_real_e01(paths, cfg, splits)
+    np.save(
+        paths.models_dir / "oof_e00_seasonal_naive_7.npy",
+        np.full((2, 4, 5), 1.0, dtype=np.float32),
+    )
+
+    ids = ["E02", "E03", "E04", "E05", "E06a", "E08", "E10", "E11"]
+    out = run_stage4_suite(paths=paths, config=cfg, experiments=ids)
+    for eid in ("E08", "E10", "E11"):
+        assert out["eligibility_summary"][eid]["statuses"]["cold_start"] == "NOT_MEASURED"
+        assert out["eligibility_summary"][eid]["model_eligibility"] == "PROVISIONAL_UNMEASURED"
+        assert "cold_start_diagnostics" not in out["experiments"][eid]
 
 
 def test_pt02_l2_04_tampered_e01_std_rejected_and_e02_level_wrmsse_healed(tmp_path: Path) -> None:

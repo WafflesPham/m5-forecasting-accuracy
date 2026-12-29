@@ -1073,10 +1073,10 @@ def check_satisficing_metrics(
         overall_status = CheckStatus.INVALID.value
     elif CheckStatus.FAIL.value in active_statuses:
         overall_status = CheckStatus.FAIL.value
-    elif CheckStatus.NOT_MEASURED.value in active_statuses:
-        overall_status = CheckStatus.NOT_MEASURED.value
     elif CheckStatus.NO_SAMPLES.value in active_statuses:
         overall_status = CheckStatus.NO_SAMPLES.value
+    elif CheckStatus.NOT_MEASURED.value in active_statuses:
+        overall_status = CheckStatus.NOT_MEASURED.value
     else:
         overall_status = CheckStatus.PASS.value
 
