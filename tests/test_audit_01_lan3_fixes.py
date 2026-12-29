@@ -1148,10 +1148,8 @@ def test_b12_e01_handling_preserves_other_models_in_valid_suite(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B12: Xử lý E01 không làm đổi kết quả các mô hình khác khi dữ liệu hợp lệ."""
+    """B12a: Xử lý/rescore E01 hợp lệ không làm đổi kết quả các mô hình khác trong suite."""
     env = _build_synthetic_workspace(tmp_path, include_fingerprints=True)
-    # Gắn nhãn giao thức v3 cho metadata tổng hợp để run_stage4_suite đọc cache hợp lệ.
-    # Bổ sung tiền đề E02..E06b hợp lệ để đường tải gián tiếp của E05/E08 đủ phụ thuộc.
     e05_template = json.loads(
         (env["ws"] / "models" / "e05_lightgbm_tweedie_meta.json").read_text(encoding="utf-8")
     )
@@ -1180,6 +1178,7 @@ def test_b12_e01_handling_preserves_other_models_in_valid_suite(
     for mp in sorted((env["ws"] / "models").glob("*_meta.json")):
         d = json.loads(mp.read_text(encoding="utf-8"))
         d["cv_protocol_version"] = train_mod.TEMPORAL_CV_PROTOCOL_VERSION
+        d["cache_artifact_contract_version"] = train_mod.CACHE_ARTIFACT_CONTRACT_VERSION
         if d.get("exp_id") == "E01":
             d.setdefault("model_name", "lightgbm_tweedie")
             if "fold_wrmsse" not in d and "val_wrmsse_mean" in d:
@@ -1188,26 +1187,25 @@ def test_b12_e01_handling_preserves_other_models_in_valid_suite(
             d.setdefault("lofo_weights_per_fold", [[0.5, 0.5]] * len(env["fold_splits"]))
             d.setdefault("lofo_cat_scales_per_fold", [{"FOODS": 1.0}] * len(env["fold_splits"]))
             d.setdefault("reconciliation_applied", False)
+            d["save_models"] = False
+        if d.get("exp_id") == "E12":
+            d["save_models"] = False
+            d["model_files"] = []
         if d.get("exp_id") in {"E10", "E12", "E13"}:
             d["ensemble_selection_version"] = train_mod.ENSEMBLE_SELECTION_VERSION
         if d.get("exp_id") in {"E12", "E13"}:
             d["l9_weight_window_version"] = train_mod.L9_WEIGHT_WINDOW_VERSION
         mp.write_text(json.dumps(d, indent=2), encoding="utf-8")
-    # Sao chép workspace để so sánh E01 có fingerprint vs E01 thiếu fingerprint (OOF hợp lệ)
-    ws_no_sha = tmp_path / "syn_ws_no_sha"
-    shutil.copytree(env["ws"], ws_no_sha)
-    e01_no_sha_meta = ws_no_sha / "models" / "e01_lightgbm_tweedie_meta.json"
-    p = json.loads(e01_no_sha_meta.read_text(encoding="utf-8"))
-    p.pop("oof_sha256", None)
-    p["oof_path"] = str(ws_no_sha / "models" / "oof_e01_lightgbm_tweedie.npy")
-    e01_no_sha_meta.write_text(json.dumps(p, indent=2), encoding="utf-8")
 
-    # Cập nhật đường dẫn trong metadata bản sao trỏ đúng ws_no_sha
-    for mp in sorted((ws_no_sha / "models").glob("*_meta.json")):
+    # Tạo workspace đối chứng với E01 hợp lệ (đủ SHA, model_files, provenance) nhưng kích hoạt
+    # metric-only rescore (`eval_context_sha256` khác) -> kết quả E05..E13 phải bất biến.
+    ws_rescore = tmp_path / "syn_ws_rescore"
+    shutil.copytree(env["ws"], ws_rescore)
+    for mp in sorted((ws_rescore / "models").glob("*_meta.json")):
         d = json.loads(mp.read_text(encoding="utf-8"))
         for k in ("oof_path", "raw_oof_path"):
             if d.get(k):
-                d[k] = str(ws_no_sha / "models" / Path(d[k]).name)
+                d[k] = str(ws_rescore / "models" / Path(d[k]).name)
         mp.write_text(json.dumps(d, indent=2), encoding="utf-8")
 
     def _forbid_train(*args: Any, **kwargs: Any) -> Any:
@@ -1224,26 +1222,82 @@ def test_b12_e01_handling_preserves_other_models_in_valid_suite(
     from tests.test_audit_02_fixes import _stamp_v4_mock_context_fingerprints
 
     _stamp_v4_mock_context_fingerprints(env["paths"], suite_cfg)
-    _stamp_v4_mock_context_fingerprints(M5Paths.from_root(ws_no_sha), suite_cfg)
+    _stamp_v4_mock_context_fingerprints(M5Paths.from_root(ws_rescore), suite_cfg)
 
-    out_with_sha = train_mod.run_stage4_suite(
+    e01_rescore_meta = ws_rescore / "models" / "e01_lightgbm_tweedie_meta.json"
+    e01_d = json.loads(e01_rescore_meta.read_text(encoding="utf-8"))
+    e01_d["eval_context_sha256"] = "0" * 64
+    e01_d["val_wrmsse_mean"] = 9.99
+    e01_d["fold_wrmsse"] = [9.99] * len(env["fold_splits"])
+    e01_rescore_meta.write_text(json.dumps(e01_d, indent=2), encoding="utf-8")
+
+    out_cached = train_mod.run_stage4_suite(
         config=suite_cfg,
         paths=env["paths"],
         experiments=["E10", "E12", "E13"],
     )
-    out_without_sha = train_mod.run_stage4_suite(
+    out_rescored = train_mod.run_stage4_suite(
         config=suite_cfg,
-        paths=M5Paths.from_root(ws_no_sha),
+        paths=M5Paths.from_root(ws_rescore),
         experiments=["E10", "E12", "E13"],
     )
 
-    assert out_with_sha["best_lgbm_wrmsse"] == pytest.approx(
-        out_without_sha["best_lgbm_wrmsse"], abs=1e-12
+    assert out_cached["best_lgbm_wrmsse"] == pytest.approx(
+        out_rescored["best_lgbm_wrmsse"], abs=1e-12
     )
     for eid in ("E05", "E08", "E10", "E12", "E13"):
-        assert out_with_sha["experiments"][eid]["val_wrmsse_mean"] == pytest.approx(
-            out_without_sha["experiments"][eid]["val_wrmsse_mean"], abs=1e-12
+        assert out_cached["experiments"][eid]["val_wrmsse_mean"] == pytest.approx(
+            out_rescored["experiments"][eid]["val_wrmsse_mean"], abs=1e-12
         )
+
+
+def test_b12b_stage4_suite_rejects_e01_missing_oof_sha256(tmp_path: Path) -> None:
+    """B12b: Production `run_stage4_suite` từ chối E01 thiếu `oof_sha256` bằng ValueError."""
+    env = _build_synthetic_workspace(tmp_path, include_fingerprints=True)
+    e01_meta_p = env["metas"]["E01"]
+    e01_init = json.loads(e01_meta_p.read_text(encoding="utf-8"))
+    e01_init.setdefault("model_name", "lightgbm_tweedie")
+    e01_init.setdefault(
+        "fold_wrmsse", [float(e01_init["val_wrmsse_mean"])] * len(env["fold_splits"])
+    )
+    e01_init["cv_protocol_version"] = train_mod.TEMPORAL_CV_PROTOCOL_VERSION
+    e01_init["cache_artifact_contract_version"] = train_mod.CACHE_ARTIFACT_CONTRACT_VERSION
+    e01_meta_p.write_text(json.dumps(e01_init, indent=2), encoding="utf-8")
+
+    suite_cfg = {
+        **env["cfg"],
+        "stage4": {"ensemble": {"candidate_exp_ids": ["E05", "E08"]}},
+    }
+    from tests.test_audit_02_fixes import _stamp_v4_mock_context_fingerprints
+
+    _stamp_v4_mock_context_fingerprints(env["paths"], suite_cfg)
+    e01_d = json.loads(e01_meta_p.read_text(encoding="utf-8"))
+    e01_d.pop("oof_sha256", None)
+    e01_meta_p.write_text(json.dumps(e01_d, indent=2), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="oof_sha256"):
+        train_mod.run_stage4_suite(
+            config=suite_cfg,
+            paths=env["paths"],
+            experiments=["E10", "E12", "E13"],
+        )
+
+
+def test_b12c_direct_legacy_e01_helper_compatibility(tmp_path: Path) -> None:
+    """B12c: Helper trực tiếp tách biệt vẫn hỗ trợ chế độ legacy tường minh khi được yêu cầu."""
+    env = _build_synthetic_workspace(tmp_path, include_fingerprints=False)
+    res = train_mod._resolve_baseline_e01_meta(
+        env["metas"]["E01"],
+        evaluator=env["evaluator"],
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        fold_splits=env["fold_splits"],
+        weight_window_days=4,
+        require_oof_fingerprint=False,
+        require_artifact_contract=False,
+        expected_save_models=None,
+    )
+    assert float(res["val_wrmsse_mean"]) == pytest.approx(env["scores"]["E01"], abs=1e-12)
 
 
 @pytest.mark.parametrize("bad_json", ["[]", "null", '"string"', "123"])

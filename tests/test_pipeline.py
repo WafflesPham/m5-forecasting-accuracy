@@ -1498,7 +1498,7 @@ def test_stage4_end_to_end_e02_to_e10_smoke_and_nested_lofo_blend(tmp_path: Path
     assert list(summary["experiments"].keys()) == expected_ids
 
     exp_df = pd.read_csv(paths.reports_dir / "experiments.csv")
-    assert exp_df["exp_id"].tolist() == expected_ids
+    assert exp_df["exp_id"].tolist() == ["E01", *expected_ids]
 
     for eid in expected_ids:
         res = summary["experiments"][eid]
@@ -1544,7 +1544,7 @@ def test_stage4_end_to_end_e02_to_e10_smoke_and_nested_lofo_blend(tmp_path: Path
         e10_meta["val_wrmsse_mean"]
     )
     exp_df_2 = pd.read_csv(paths.reports_dir / "experiments.csv")
-    assert exp_df_2["exp_id"].tolist() == expected_ids
+    assert exp_df_2["exp_id"].tolist() == ["E01", *expected_ids]
 
     # Gọi lại `--experiments E07 --force` phải giữ đúng `current_spec` từ cache E02..E06b
     # thay vì quay về 17 đặc trưng mặc định.
@@ -1833,6 +1833,7 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
         WRMSSE_METRIC_VERSION,
         _extract_portable_basename,
         _prepare_portable_meta_payload,
+        compute_file_sha256,
     )
 
     assert (
@@ -1909,10 +1910,16 @@ def test_stage4_cli_normalization_portable_cache_and_missing_e10_error(tmp_path:
                     "decision": "keep",
                     "metric_version": WRMSSE_METRIC_VERSION,
                     "oof_path": stored_oof,
+                    "oof_sha256": compute_file_sha256(oof_file),
                     "fallback_oof_path": r"D:\private\win\models\oof_e00_seasonal_naive_28.npy",
+                    "fallback_oof_sha256": compute_file_sha256(fb_file),
                     "raw_oof_path": stored_raw,
+                    "raw_oof_sha256": compute_file_sha256(raw_file),
                     "optuna_study_path": stored_study,
+                    "optuna_study_sha256": compute_file_sha256(study_file),
+                    "save_models": True,
                     "model_files": [stored_model],
+                    "model_files_sha256": [compute_file_sha256(model_file)],
                 }
             ),
             encoding="utf-8",

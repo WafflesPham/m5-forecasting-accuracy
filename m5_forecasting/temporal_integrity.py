@@ -716,6 +716,15 @@ def validate_experiment_metadata(
     elif n_folds is not None:
         return False, "Missing required fold_wrmsse list in metadata"
 
+    if "train_time_sec" in data and data["train_time_sec"] is not None:
+        if not is_valid_finite_nonneg_number(data["train_time_sec"]):
+            return False, f"Invalid train_time_sec: {data['train_time_sec']!r}"
+
+    if "peak_ram_mb" in data and data["peak_ram_mb"] is not None:
+        raw_ram = data["peak_ram_mb"]
+        if not is_valid_finite_nonneg_number(raw_ram) or float(raw_ram) <= 0.0:
+            return False, f"Invalid peak_ram_mb: {raw_ram!r}"
+
     return True, "ok"
 
 

@@ -22,13 +22,17 @@ import argparse
 import gc
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
+import sqlite3
 import sys
+import threading
 import time
-import tracemalloc
+import uuid
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -59,9 +63,11 @@ from m5_forecasting.dataset import (
     _validate_valid_end_day,
     load_stage2_raw_tables,
     validate_locked_folds_frame,
+    validate_unique_price_keys,
 )
 from m5_forecasting.evaluate import (
     M5_HIERARCHY_LEVEL_COLS,
+    CheckStatus,
     check_satisficing_metrics,
     compute_rmsse,
     compute_rmsse_denominators_2d,
@@ -150,6 +156,7 @@ WRMSSE_METRIC_VERSION: str = "m5_guide_leading_zero_v2"
 STRUCTURAL_ZERO_RULE_VERSION: str = "causal_release_price_gt0_v2"
 RECONCILIATION_VERSION: str = "l9_to_l12_masked_base_v2"
 TEMPORAL_CV_PROTOCOL_VERSION: str = "strict_temporal_inner_val_v4"
+CACHE_ARTIFACT_CONTRACT_VERSION: str = "artifact_integrity_v2"
 ENSEMBLE_SELECTION_VERSION: str = "strict_past_only_temporal_v4"
 L9_WEIGHT_WINDOW_VERSION: str = "causal_inner_train_split_w_v4"
 TREND_STOCKOUT_IMPL_VERSION: str = "in_window_triple_zero_v2"
@@ -317,18 +324,88 @@ def compute_file_sha256(path: Path | str, chunk_size: int = 1024 * 1024) -> str:
     return hasher.hexdigest()
 
 
+def _create_unique_temp_path(target_path: Path) -> Path:
+    """Tạo đường dẫn tệp tạm duy nhất theo PID + UUID trong cùng thư mục đích."""
+    return target_path.with_name(
+        f"{target_path.stem}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}{target_path.suffix}"
+    )
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Ghi JSON qua tệp tạm cùng thư mục rồi thay thế nguyên tử bằng `os.replace`."""
+    """Ghi JSON qua tệp tạm duy nhất cùng thư mục rồi thay thế nguyên tử bằng `os.replace`."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp_path = _create_unique_temp_path(path)
+    tmp_created = False
     try:
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, ensure_ascii=False)
+        with tmp_path.open("x", encoding="utf-8") as fh:
+            tmp_created = True
+            json.dump(payload, fh, indent=2, ensure_ascii=False, allow_nan=False)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
+    except BaseException:
+        if tmp_created:
             try:
-                tmp_path.unlink()
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_save_npy(path: Path, arr: np.ndarray) -> None:
+    """Ghi mảng NumPy qua tệp tạm duy nhất `.npy` rồi thay thế nguyên tử bằng `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = _create_unique_temp_path(path)
+    tmp_created = False
+    try:
+        with tmp_p.open("xb") as fh:
+            tmp_created = True
+            np.save(fh, arr, allow_pickle=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, path)
+    except BaseException:
+        if tmp_created:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_save_model_file(path: Path, save_fn: Callable[[Path], None]) -> None:
+    """Ghi tệp mô hình qua tệp tạm duy nhất giữ nguyên phần mở rộng rồi `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = _create_unique_temp_path(path)
+    try:
+        save_fn(tmp_p)
+        if not tmp_p.is_file():
+            raise OSError(f"Model save callback did not produce temp file: {tmp_p}")
+        os.replace(tmp_p, path)
+    except BaseException:
+        try:
+            tmp_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_csv(path: Path, df: pd.DataFrame) -> None:
+    """Ghi DataFrame CSV qua tệp tạm duy nhất rồi thay thế nguyên tử bằng `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = _create_unique_temp_path(path)
+    tmp_created = False
+    try:
+        with tmp_p.open("x", encoding="utf-8", newline="") as fh:
+            tmp_created = True
+            df.to_csv(fh, index=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, path)
+    except BaseException:
+        if tmp_created:
+            try:
+                tmp_p.unlink(missing_ok=True)
             except OSError:
                 pass
         raise
@@ -419,8 +496,8 @@ class ExperimentRecord:
     model_name: str
     val_wrmsse_mean: float
     val_wrmsse_std: float
-    train_time_sec: float
-    peak_ram_mb: float
+    train_time_sec: float | None
+    peak_ram_mb: float | None
     decision: Literal["keep", "discard", "baseline"]
     notes: str = ""
     reference_exp_id: str | None = None
@@ -565,21 +642,46 @@ class SeasonalNaiveBaseline(BaseEstimator, RegressorMixin):
         return np.clip(preds, 0.0, None)
 
 
-def get_process_rss_mb() -> float:
-    """Đo bộ nhớ RSS hiện tại của tiến trình tính bằng MB (dùng `psutil` nếu có)."""
+def get_process_rss_mb() -> float | None:
+    """Đo bộ nhớ RSS hiện tại của tiến trình chính bằng MiB (`None` nếu thiếu `psutil`)."""
     try:
         import psutil
 
-        return float(psutil.Process(os.getpid()).memory_info().rss / (1024.0**2))
+        rss_bytes = float(psutil.Process(os.getpid()).memory_info().rss)
+        if not math.isfinite(rss_bytes) or rss_bytes <= 0.0:
+            return None
+        return float(rss_bytes / (1024.0**2))
     except ImportError:
-        if tracemalloc.is_tracing():
-            current, _ = tracemalloc.get_traced_memory()
-            return float(current / (1024.0**2))
-        return 0.0
+        return None
+
+
+def get_process_tree_rss_mb() -> float | None:
+    """Đo tổng RSS (MiB) của tiến trình hiện tại và mọi tiến trình con đệ quy (`psutil`).
+
+    Trả về `None` khi `psutil` không khả dụng (tuyệt đối không giả lập `0.0` là `"measured"`).
+    """
+    try:
+        import psutil
+    except ImportError:
+        return None
+
+    try:
+        proc = psutil.Process(os.getpid())
+        total_bytes = float(proc.memory_info().rss)
+        for child in proc.children(recursive=True):
+            try:
+                total_bytes += float(child.memory_info().rss)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        if not math.isfinite(total_bytes) or total_bytes <= 0.0:
+            return None
+        return float(total_bytes / (1024.0**2))
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return None
 
 
 def get_process_peak_wset_mb() -> float | None:
-    """Trả về đỉnh RAM mức hệ điều hành (MB: Windows `peak_wset`, POSIX `ru_maxrss`)."""
+    """Trả về đỉnh RAM mức hệ điều hành (MiB: Windows `peak_wset`, POSIX `ru_maxrss`)."""
     try:
         import psutil
 
@@ -603,23 +705,121 @@ def get_process_peak_wset_mb() -> float | None:
 
 
 class PeakRamTracker:
-    """Theo dõi mức sử dụng RAM đỉnh (MB) một cách trung thực trong một phiên thí nghiệm."""
+    """Theo dõi mức sử dụng RAM đỉnh (MiB) theo cây tiến trình bằng luồng nền 50 ms."""
 
-    def __init__(self, include_os_peak: bool = False) -> None:
-        """Khởi tạo bộ đo RAM với tùy chọn cộng gộp `peak_wset` mức hệ điều hành."""
-        self.include_os_peak = include_os_peak
-        self.peak_mb: float = 0.0
+    def __init__(
+        self,
+        include_os_peak: bool = False,
+        poll_interval_sec: float = 0.05,
+        auto_start: bool = True,
+    ) -> None:
+        """Khởi tạo bộ đo RAM (cấm bật `include_os_peak=True` cho các bước trong suite chung)."""
+        self.include_os_peak = bool(include_os_peak)
+        self.poll_interval_sec = max(0.005, float(poll_interval_sec))
+        self.ram_unit: str = "MiB"
+        self.ram_measurement_scope: str = (
+            "isolated_os_peak" if self.include_os_peak else "shared_process_tree_rss"
+        )
+        self.peak_mb: float | None = None
+        self._observed_peak_mb: float | None = None
+        self.ram_status: str = "unavailable"
+        self._partial_resumed: bool = False
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
         self.sample()
+        if auto_start:
+            self.start()
 
-    def sample(self) -> float:
-        """Lấy mẫu RSS hiện tại và cập nhật ngưỡng đỉnh `peak_mb`."""
-        current = get_process_rss_mb()
-        if current > self.peak_mb:
-            self.peak_mb = current
-        if self.include_os_peak:
-            os_peak = get_process_peak_wset_mb()
-            if os_peak is not None and os_peak > self.peak_mb:
-                self.peak_mb = os_peak
+    def _poll_loop(self) -> None:
+        while not self._stop_event.wait(self.poll_interval_sec):
+            self.sample()
+
+    def start(self) -> PeakRamTracker:
+        """Bắt đầu luồng daemon lấy mẫu RAM theo chu kỳ `poll_interval_sec`."""
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._stop_event.clear()
+                self._thread = threading.Thread(
+                    target=self._poll_loop,
+                    name="m5-peak-ram-sampler",
+                    daemon=True,
+                )
+                self._thread.start()
+        return self
+
+    def stop(self) -> float | None:
+        """Dừng luồng lấy mẫu nền, lấy mẫu chốt cuối và trả về `peak_mb` (`float | None`)."""
+        self._stop_event.set()
+        thr = self._thread
+        if thr is not None and thr.is_alive():
+            thr.join(timeout=max(0.5, 5.0 * self.poll_interval_sec))
+        self._thread = None
+        self.sample()
+        return self.peak_mb
+
+    def __enter__(self) -> PeakRamTracker:
+        self.start()
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.stop()
+
+    def merge_resumed_fold_ram(self, fold_peak_mb: Any) -> None:
+        """Hợp nhất đỉnh RAM từ fold checkpoint khi resume; thiếu/lỗi -> `partial_resumed`."""
+        valid = (
+            fold_peak_mb is not None
+            and not isinstance(fold_peak_mb, (bool, np.bool_))
+            and isinstance(fold_peak_mb, (int, float, np.number))
+            and math.isfinite(float(fold_peak_mb))
+            and float(fold_peak_mb) > 0.0
+        )
+        with self._lock:
+            if not valid:
+                self._partial_resumed = True
+                self.peak_mb = None
+                self.ram_status = "partial_resumed"
+                return
+            f_val = float(fold_peak_mb)
+            self._observed_peak_mb = (
+                f_val
+                if self._observed_peak_mb is None
+                else max(self._observed_peak_mb, f_val)
+            )
+            if not self._partial_resumed:
+                self.peak_mb = self._observed_peak_mb
+                self.ram_status = "measured"
+
+    def sample(self) -> float | None:
+        """Lấy mẫu RSS cây tiến trình hiện tại và cập nhật ngưỡng đỉnh `peak_mb`."""
+        current = get_process_tree_rss_mb()
+        os_peak = get_process_peak_wset_mb() if self.include_os_peak else None
+        with self._lock:
+            if current is not None and math.isfinite(current) and current > 0.0:
+                self._observed_peak_mb = (
+                    current
+                    if self._observed_peak_mb is None
+                    else max(self._observed_peak_mb, current)
+                )
+            if os_peak is not None and math.isfinite(os_peak) and os_peak > 0.0:
+                self._observed_peak_mb = (
+                    os_peak
+                    if self._observed_peak_mb is None
+                    else max(self._observed_peak_mb, os_peak)
+                )
+            if self._partial_resumed:
+                self.peak_mb = None
+                self.ram_status = "partial_resumed"
+            elif (
+                self._observed_peak_mb is not None
+                and math.isfinite(self._observed_peak_mb)
+                and self._observed_peak_mb > 0.0
+            ):
+                self.peak_mb = self._observed_peak_mb
+                self.ram_status = "measured"
+            else:
+                self.peak_mb = None
+                self.ram_status = "unavailable"
         return current
 
 
@@ -1052,10 +1252,11 @@ def build_price_matrix(
     if missing_days:
         raise ValueError(f"Day column(s) missing from calendar_df['d']: {missing_days[:5]}")
 
-    day_weeks = cal_indexed.loc[list(day_cols), "wm_yr_wk"].to_numpy(dtype=np.int32)
+    day_weeks = cal_indexed.loc[list(day_cols), "wm_yr_wk"].to_numpy(dtype=np.int64)
     uniq_weeks, week_inv = np.unique(day_weeks, return_inverse=True)
 
     wk_price = np.full((n_series, len(uniq_weeks)), np.nan, dtype=np.float32)
+    validate_unique_price_keys(prices_df, context="build_price_matrix")
     if not prices_df.empty:
         # Sắp xếp tất định bằng mergesort trước khi điền ma trận tuần × chuỗi.
         prices_sorted = prices_df.sort_values(
@@ -1072,7 +1273,7 @@ def build_price_matrix(
             [prices_sorted["store_id"].astype(str), prices_sorted["item_id"].astype(str)]
         )
         p_rows = key_to_row.reindex(p_keys).to_numpy()
-        p_cols = wk_to_col.reindex(prices_sorted["wm_yr_wk"].to_numpy(dtype=np.int32)).to_numpy()
+        p_cols = wk_to_col.reindex(prices_sorted["wm_yr_wk"].to_numpy(dtype=np.int64)).to_numpy()
         valid_mask = pd.notna(p_rows) & pd.notna(p_cols)
         if valid_mask.any():
             wk_price[
@@ -1269,11 +1470,13 @@ def log_experiment(
                 combined = pd.concat([existing_df, row_df], ignore_index=True)
         else:
             combined = pd.concat([existing_df, row_df], ignore_index=True)
-        combined.to_csv(csv_path, index=False)
+        _atomic_write_csv(csv_path, combined)
+    elif csv_path.is_file() and csv_path.stat().st_size > 0:
+        existing_df = pd.read_csv(csv_path)
+        combined = pd.concat([existing_df, row_df], ignore_index=True)
+        _atomic_write_csv(csv_path, combined)
     else:
-        # Chỉ ghi dòng tiêu đề khi file CSV chưa tồn tại hoặc rỗng 0 byte để tránh mất header.
-        write_header = (not csv_path.exists()) or (csv_path.stat().st_size == 0)
-        row_df.to_csv(csv_path, mode="a", header=write_header, index=False)
+        _atomic_write_csv(csv_path, row_df)
 
     if use_mlflow:
         try:
@@ -1292,15 +1495,439 @@ def log_experiment(
                     "decision": record.decision,
                 }
             )
-            mlflow.log_metrics(
-                {
-                    "val_wrmsse_mean": record.val_wrmsse_mean,
-                    "val_wrmsse_std": record.val_wrmsse_std,
-                    "train_time_sec": record.train_time_sec,
-                    "peak_ram_mb": record.peak_ram_mb,
-                }
-            )
+            mlflow_metrics: dict[str, float] = {
+                "val_wrmsse_mean": float(record.val_wrmsse_mean),
+                "val_wrmsse_std": float(record.val_wrmsse_std),
+            }
+            if record.train_time_sec is not None:
+                mlflow_metrics["train_time_sec"] = float(record.train_time_sec)
+            if record.peak_ram_mb is not None:
+                mlflow_metrics["peak_ram_mb"] = float(record.peak_ram_mb)
+            mlflow.log_metrics(mlflow_metrics)
     return csv_path
+
+
+def _parse_valid_nonneg_float(val: Any) -> float | None:
+    """Phân tích số thực hữu hạn `>= 0` (trả về `None` nếu thiếu, `bool`, `NaN`/`±Inf`, `< 0`)."""
+    if val is None or isinstance(val, (bool, np.bool_)):
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval) or fval < 0.0:
+        return None
+    return fval
+
+
+def _parse_valid_pos_float(val: Any) -> float | None:
+    """Phân tích số thực hữu hạn `> 0` (trả về `None` nếu thiếu, `bool`, `NaN`/`±Inf`, `<= 0`)."""
+    fval = _parse_valid_nonneg_float(val)
+    if fval is None or fval <= 0.0:
+        return None
+    return fval
+
+
+def compute_experiment_runtime_breakdown(
+    exp_id: str,
+    meta: Mapping[str, Any],
+    ancestor_metas: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    shared_prep_time_sec: float | None = None,
+    shared_prep_warm: bool = False,
+    configured_candidate_exp_ids: Sequence[str] | None = None,
+    resource_metrics_origin: str | None = None,
+) -> dict[str, Any]:
+    """Tính 4 chỉ số thời gian chạy theo DAG phụ thuộc (C07, không cộng trùng `shared_prep`)."""
+    eid = str(exp_id)
+    unmeasured_hints = {"unavailable", "partial_resumed", "not_measured"}
+
+    def _extract_step_rt(m: Mapping[str, Any]) -> tuple[float | None, str]:
+        raw_st = m.get("runtime_status")
+        st_l = str(raw_st).strip().lower() if raw_st is not None else ""
+        if st_l in unmeasured_hints:
+            return None, CheckStatus.NOT_MEASURED.value
+        if st_l == "invalid":
+            return None, CheckStatus.INVALID.value
+        raw_rt = m.get("train_time_sec")
+        if raw_rt is None and "train_time_sec" not in m and isinstance(
+            m.get("runtime_breakdown"), Mapping
+        ):
+            raw_rt = m["runtime_breakdown"].get("measured_step_wall_clock_sec")
+        if raw_rt is None:
+            return None, CheckStatus.NOT_MEASURED.value
+        parsed = _parse_valid_nonneg_float(raw_rt)
+        if parsed is None:
+            return None, CheckStatus.INVALID.value
+        return parsed, "measured"
+
+    def _cand_to_exp_id(cand_name: str) -> str:
+        s = str(cand_name).strip()
+        if ancestor_metas and s in ancestor_metas:
+            return s
+        return s.split("_", 1)[0]
+
+    step_rt, step_st = _extract_step_rt(meta)
+
+    prep_sec: float | None = None
+    prep_add = 0.0
+    prep_valid = True
+    if shared_prep_time_sec is not None:
+        parsed_prep = _parse_valid_nonneg_float(shared_prep_time_sec)
+        if parsed_prep is None:
+            prep_valid = False
+        else:
+            prep_sec = parsed_prep
+            prep_add = parsed_prep
+
+    participating_cv_ancestors: list[str] = []
+    serving_consensus_ancestors: list[str] = []
+    full_suite_candidates: list[str] = []
+
+    if eid == "E10":
+        cand_names = [str(c) for c in (meta.get("candidate_names") or [])]
+        cand_ids = [_cand_to_exp_id(c) for c in cand_names]
+        lofo_w = meta.get("lofo_weights_per_fold")
+        if (
+            isinstance(lofo_w, Sequence)
+            and not isinstance(lofo_w, (str, bytes))
+            and len(lofo_w) > 0
+        ):
+            seen_cv: set[str] = set()
+            for w_vec in lofo_w:
+                if not isinstance(w_vec, Sequence) or isinstance(w_vec, (str, bytes)):
+                    continue
+                for k, cid in enumerate(cand_ids):
+                    if cid in {"E00", eid} or k >= len(w_vec):
+                        continue
+                    wk = w_vec[k]
+                    if (
+                        wk is not None
+                        and not isinstance(wk, (bool, np.bool_))
+                        and isinstance(wk, (int, float, np.number))
+                        and math.isfinite(float(wk))
+                        and abs(float(wk)) > 1e-12
+                    ):
+                        if cid not in seen_cv:
+                            seen_cv.add(cid)
+                            participating_cv_ancestors.append(cid)
+        else:
+            participating_cv_ancestors = list(
+                dict.fromkeys(c for c in cand_ids if c not in {"E00", eid})
+            )
+
+        cons_w = meta.get("consensus_weights")
+        seen_srv: set[str] = set()
+        if isinstance(cons_w, Mapping):
+            for cname, wk in cons_w.items():
+                cid = _cand_to_exp_id(str(cname))
+                if cid in {"E00", eid}:
+                    continue
+                if (
+                    wk is not None
+                    and not isinstance(wk, (bool, np.bool_))
+                    and isinstance(wk, (int, float, np.number))
+                    and math.isfinite(float(wk))
+                    and abs(float(wk)) > 1e-6
+                ):
+                    if cid not in seen_srv:
+                        seen_srv.add(cid)
+                        serving_consensus_ancestors.append(cid)
+        elif isinstance(cons_w, Sequence) and not isinstance(cons_w, (str, bytes)):
+            for k, cid in enumerate(cand_ids):
+                if cid in {"E00", eid} or k >= len(cons_w):
+                    continue
+                wk = cons_w[k]
+                if (
+                    wk is not None
+                    and not isinstance(wk, (bool, np.bool_))
+                    and isinstance(wk, (int, float, np.number))
+                    and math.isfinite(float(wk))
+                    and abs(float(wk)) > 1e-6
+                ):
+                    if cid not in seen_srv:
+                        seen_srv.add(cid)
+                        serving_consensus_ancestors.append(cid)
+
+        src_full = (
+            configured_candidate_exp_ids
+            if configured_candidate_exp_ids is not None
+            else cand_ids
+        )
+        full_suite_candidates = list(
+            dict.fromkeys(str(c) for c in src_full if str(c) not in {"E00", eid})
+        )
+    elif eid in {"E12", "E13"}:
+        participating_cv_ancestors = ["E08"]
+        serving_consensus_ancestors = ["E08"]
+        src_full = (
+            configured_candidate_exp_ids
+            if configured_candidate_exp_ids is not None
+            else ["E08"]
+        )
+        full_suite_candidates = list(
+            dict.fromkeys(str(c) for c in src_full if str(c) not in {"E00", eid})
+        )
+    else:
+        src_full = configured_candidate_exp_ids or []
+        full_suite_candidates = list(
+            dict.fromkeys(str(c) for c in src_full if str(c) not in {"E00", eid})
+        )
+
+    def _sum_dag(anc_ids: Sequence[str]) -> tuple[float | None, str]:
+        has_invalid = (not prep_valid) or (step_st == CheckStatus.INVALID.value)
+        has_unmeasured = (step_rt is None) or (step_st != "measured")
+        total = (step_rt if step_rt is not None else 0.0) + prep_add
+        seen: set[str] = set()
+        for aid in anc_ids:
+            if aid in {"E00", eid} or aid in seen:
+                continue
+            seen.add(aid)
+            am = (ancestor_metas or {}).get(aid)
+            if am is None:
+                has_unmeasured = True
+                continue
+            a_rt, a_st = _extract_step_rt(am)
+            if a_st == CheckStatus.INVALID.value:
+                has_invalid = True
+            elif a_rt is None or a_st != "measured":
+                has_unmeasured = True
+            else:
+                total += a_rt
+        if has_invalid:
+            return None, CheckStatus.INVALID.value
+        if has_unmeasured:
+            return None, CheckStatus.NOT_MEASURED.value
+        return float(total), "measured"
+
+    cv_repro_rt, cv_status = _sum_dag(participating_cv_ancestors)
+    serving_rt, _serving_status = _sum_dag(serving_consensus_ancestors)
+    full_suite_rt, _full_status = _sum_dag(full_suite_candidates)
+
+    origin = resource_metrics_origin or str(
+        meta.get("resource_metrics_origin") or "measured_in_run"
+    )
+    return {
+        "measured_step_wall_clock_sec": step_rt,
+        "cv_reproduction_runtime_sec": cv_repro_rt,
+        "serving_consensus_runtime_sec": serving_rt,
+        "full_suite_candidates_runtime_sec": full_suite_rt,
+        "shared_prep_warm": bool(shared_prep_warm),
+        "shared_prep_time_sec": prep_sec,
+        "runtime_status": cv_status,
+        "participating_cv_ancestors": participating_cv_ancestors,
+        "serving_consensus_ancestors": serving_consensus_ancestors,
+        "resource_metrics_origin": origin,
+    }
+
+
+def _validate_model_files_binding(
+    raw_model_files: Sequence[Any],
+    resolved_mfs: Sequence[Path],
+    *,
+    exp_id: str | None = None,
+    fold_splits: Sequence[Mapping[str, Any]] | None = None,
+    fold_ids: Sequence[int] | None = None,
+) -> tuple[bool, str]:
+    """Xác thực tính duy nhất đường dẫn, `fold_id` (đúng thứ tự) và `exp_id` trên `model_files`."""
+    if len(raw_model_files) != len(resolved_mfs):
+        return False, "model_files length mismatch against resolved paths"
+    resolved_norm = [p.resolve() for p in resolved_mfs]
+    if len(set(resolved_norm)) != len(resolved_norm):
+        return False, "duplicate resolved model_files paths"
+    if fold_splits is not None and len(resolved_mfs) != len(fold_splits):
+        return (
+            False,
+            f"model_files length ({len(resolved_mfs)}) != fold_splits length ({len(fold_splits)})",
+        )
+    if fold_ids is not None and len(fold_ids) != len(resolved_mfs):
+        return (
+            False,
+            f"model_files length ({len(resolved_mfs)}) != fold_ids length ({len(fold_ids)})",
+        )
+
+    expected_slug = _exp_id_slug(exp_id) if (exp_id is not None and str(exp_id).strip()) else None
+    for idx, rmf in enumerate(resolved_mfs):
+        if fold_splits is not None:
+            expected_fid = int(fold_splits[idx].get("fold", idx))
+        elif fold_ids is not None:
+            expected_fid = int(fold_ids[idx])
+        else:
+            expected_fid = idx
+        stem = rmf.stem
+        if not re.search(rf"(?:^|_)fold_{expected_fid}(?:_|$)", stem):
+            return False, f"model_file {rmf.name!r} does not match expected fold_{expected_fid}"
+        if expected_slug is not None:
+            m_exp = re.match(r"^(e\d+(?:-?[a-z]+)?)_", stem.lower())
+            if m_exp is not None and _exp_id_slug(m_exp.group(1)) != expected_slug:
+                return (
+                    False,
+                    f"model_file {rmf.name!r} exp_id prefix "
+                    f"{m_exp.group(1)!r} != {expected_slug!r}",
+                )
+    return True, "ok"
+
+
+def _build_experiment_record_from_meta(
+    exp_id: str,
+    data: Mapping[str, Any],
+) -> ExperimentRecord:
+    """Dựng `ExperimentRecord` từ metadata thí nghiệm đã xác minh để đồng bộ CSV."""
+    raw_hyp = data.get("hypothesis")
+    if isinstance(raw_hyp, str) and raw_hyp.strip():
+        hypothesis = raw_hyp
+    elif exp_id == "E00":
+        seasonality = data.get("seasonality", 7)
+        hypothesis = (
+            f"San toi thieu Tier-1: lap chu ky {seasonality} ngay gan nhat "
+            "(SeasonalNaiveBaseline tren 5 folds co dinh)"
+        )
+    elif exp_id == "E01":
+        hypothesis = (
+            "Baseline ML Tier-2 dau tien (LightGBM Tweedie p=1.1, dac trung tinh + "
+            "lich + gia co ban nhan qua tren 5 folds co dinh)"
+        )
+    else:
+        hypothesis = ""
+
+    raw_ref_id = data.get("reference_exp_id")
+    ref_exp_id = (
+        str(raw_ref_id)
+        if raw_ref_id is not None and str(raw_ref_id).strip()
+        else None
+    )
+    raw_ref_w = data.get("reference_wrmsse")
+    ref_wrmsse = (
+        float(raw_ref_w) if is_valid_finite_nonneg_number(raw_ref_w) else None
+    )
+    raw_delta_w = data.get("delta_wrmsse")
+    delta_wrmsse: float | None = None
+    if (
+        raw_delta_w is not None
+        and not isinstance(raw_delta_w, (bool, np.bool_))
+        and isinstance(raw_delta_w, (int, float, np.number))
+        and np.isfinite(float(raw_delta_w))
+    ):
+        delta_wrmsse = float(raw_delta_w)
+
+    raw_dec = str(data.get("decision", "baseline"))
+    decision: Literal["keep", "discard", "baseline"] = (
+        raw_dec if raw_dec in ("keep", "discard", "baseline") else "baseline"  # type: ignore[assignment]
+    )
+
+    rt_hint = (
+        str(data.get("runtime_status", "")).strip().lower()
+        if data.get("runtime_status") is not None
+        else ""
+    )
+    train_time_sec: float | None = (
+        None
+        if rt_hint in {"unavailable", "partial_resumed", "not_measured", "invalid"}
+        else _parse_valid_nonneg_float(data.get("train_time_sec"))
+    )
+
+    rm_hint = (
+        str(data.get("ram_status", "")).strip().lower()
+        if data.get("ram_status") is not None
+        else ""
+    )
+    peak_ram_mb: float | None = (
+        None
+        if rm_hint in {"unavailable", "partial_resumed", "not_measured", "invalid"}
+        else _parse_valid_pos_float(data.get("peak_ram_mb"))
+    )
+
+    return ExperimentRecord(
+        exp_id=str(exp_id),
+        hypothesis=hypothesis,
+        model_name=str(data.get("model_name", "")),
+        val_wrmsse_mean=float(data["val_wrmsse_mean"]),
+        val_wrmsse_std=float(data.get("val_wrmsse_std", 0.0)),
+        train_time_sec=train_time_sec,
+        peak_ram_mb=peak_ram_mb,
+        decision=decision,
+        notes=str(data.get("notes", "")),
+        reference_exp_id=ref_exp_id,
+        reference_wrmsse=ref_wrmsse,
+        delta_wrmsse=delta_wrmsse,
+    )
+
+
+def _csv_row_matches_record(csv_path: Path, record: ExperimentRecord) -> bool:
+    """Kiểm tra `csv_path` có đúng 1 dòng cho `record.exp_id` khớp trường chuỗi và số thực."""
+    try:
+        if not csv_path.is_file() or csv_path.stat().st_size == 0:
+            return False
+        df = pd.read_csv(csv_path)
+    except (OSError, ValueError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        return False
+    if "exp_id" not in df.columns:
+        return False
+    matches = df.loc[df["exp_id"].astype(str) == str(record.exp_id)]
+    if len(matches) != 1:
+        return False
+    row = matches.iloc[0]
+
+    def _str_eq(col: str, expected: str) -> bool:
+        if col not in df.columns:
+            return False
+        raw = row[col]
+        actual = "" if pd.isna(raw) else str(raw)
+        return actual == expected
+
+    if not (
+        _str_eq("hypothesis", record.hypothesis)
+        and _str_eq("model_name", record.model_name)
+        and _str_eq("decision", record.decision)
+        and _str_eq("notes", record.notes)
+    ):
+        return False
+
+    if record.reference_exp_id is None:
+        if "reference_exp_id" in df.columns:
+            raw_ref = row["reference_exp_id"]
+            if not pd.isna(raw_ref) and str(raw_ref).strip() != "":
+                return False
+    else:
+        if not _str_eq("reference_exp_id", record.reference_exp_id):
+            return False
+
+    for col, exp_val in (
+        ("val_wrmsse_mean", record.val_wrmsse_mean),
+        ("val_wrmsse_std", record.val_wrmsse_std),
+    ):
+        if col not in df.columns:
+            return False
+        raw_num = row[col]
+        if pd.isna(raw_num):
+            return False
+        try:
+            fval = float(raw_num)
+        except (TypeError, ValueError):
+            return False
+        if not np.isfinite(fval) or abs(fval - float(exp_val)) > 1e-6:
+            return False
+
+    for col, opt_val in (
+        ("train_time_sec", record.train_time_sec),
+        ("peak_ram_mb", record.peak_ram_mb),
+        ("reference_wrmsse", record.reference_wrmsse),
+        ("delta_wrmsse", record.delta_wrmsse),
+    ):
+        if opt_val is None:
+            if col in df.columns and not pd.isna(row[col]) and str(row[col]).strip() != "":
+                return False
+        else:
+            if col not in df.columns or pd.isna(row[col]):
+                return False
+            try:
+                fval = float(row[col])
+            except (TypeError, ValueError):
+                return False
+            if not np.isfinite(fval) or abs(fval - float(opt_val)) > 1e-6:
+                return False
+
+    return True
 
 
 def _resolve_stage3_config(
@@ -1315,13 +1942,114 @@ def _resolve_stage3_config(
     )
 
 
+def _validate_lgb_subsample(val: Any, name: str) -> float:
+    """Xác thực `subsample`/`bagging_fraction` là số thực hữu hạn trong `(0, 1]`, từ chối `bool`."""
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite number in (0, 1], got bool {val!r}")
+    if not isinstance(val, (int, float, np.integer, np.floating)):
+        raise ValueError(
+            f"{name} must be a finite number in (0, 1], got {type(val).__name__} {val!r}"
+        )
+    v = float(val)
+    if not np.isfinite(v) or v <= 0.0 or v > 1.0:
+        raise ValueError(f"{name} must be finite and in (0, 1], got {val!r}")
+    return v
+
+
+def _validate_lgb_bagging_freq(val: Any, name: str) -> int:
+    """Xác thực `subsample_freq`/`bagging_freq` là số nguyên >= 0, từ chối `bool`/phân số/NaN."""
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a non-negative integer, got bool {val!r}")
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+    elif isinstance(val, (float, np.floating)):
+        fv = float(val)
+        max_exact_float_int = float(1 << 53)
+        if not np.isfinite(fv) or fv != float(np.floor(fv)) or abs(fv) > max_exact_float_int:
+            raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+        iv = int(fv)
+    else:
+        raise ValueError(f"{name} must be a non-negative integer, got {type(val).__name__} {val!r}")
+    if iv < 0:
+        raise ValueError(f"{name} must be a non-negative integer (>= 0), got {val!r}")
+    if iv > 2_147_483_647:
+        raise ValueError(
+            f"{name} must be <= 2147483647 (signed int32 max), got {val!r}"
+        )
+    return iv
+
+
+def _validate_optional_mapping(raw: Any, name: str) -> dict[str, Any]:
+    """Xác thực cấu hình ánh xạ tùy chọn (`None` -> `{}`, từ chối mọi kiểu phi-Mapping)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"{name} must be a mapping or null, got {type(raw).__name__} {raw!r}"
+        )
+    return dict(raw)
+
+
+def _resolve_cv_embargo_days(cfg: Mapping[str, Any]) -> int:
+    """Xác thực `cv.embargo_days` theo chính sách HYBRID (thiếu -> 0, null -> ValueError)."""
+    cv_cfg = _validate_optional_mapping(cfg.get("cv"), "cv")
+    if "embargo_days" not in cv_cfg:
+        return 0
+    return validate_nonneg_int_config(cv_cfg["embargo_days"], "cv.embargo_days")
+
+
+def _normalize_stage4_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Chuẩn hóa và xác thực sớm các nhánh `cv` và `stage4` theo chính sách HYBRID."""
+    norm_cfg = dict(cfg)
+    cv_cfg = _validate_optional_mapping(norm_cfg.get("cv"), "cv")
+    _resolve_cv_embargo_days({"cv": cv_cfg})
+    if "weight_window_days" in cv_cfg:
+        validate_positive_int_config(cv_cfg["weight_window_days"], "cv.weight_window_days")
+    norm_cfg["cv"] = cv_cfg
+
+    s4_cfg = _validate_optional_mapping(norm_cfg.get("stage4"), "stage4")
+    for sec_key in (
+        "features",
+        "downstream_loss",
+        "lgbm_ablation",
+        "catboost",
+        "xgboost",
+        "ensemble",
+    ):
+        if sec_key in s4_cfg:
+            s4_cfg[sec_key] = _validate_optional_mapping(
+                s4_cfg.get(sec_key), f"stage4.{sec_key}"
+            )
+    if "e11_e13" in s4_cfg:
+        e11_e13_cfg = _validate_optional_mapping(s4_cfg.get("e11_e13"), "stage4.e11_e13")
+        for sub_key in ("l9_dataset", "l9_lgbm", "e13_mlp"):
+            if sub_key in e11_e13_cfg:
+                e11_e13_cfg[sub_key] = _validate_optional_mapping(
+                    e11_e13_cfg.get(sub_key), f"stage4.e11_e13.{sub_key}"
+                )
+        s4_cfg["e11_e13"] = e11_e13_cfg
+    if "optuna" in s4_cfg:
+        opt_cfg = _validate_optional_mapping(s4_cfg.get("optuna"), "stage4.optuna")
+        if "space" in opt_cfg:
+            space_cfg = _validate_optional_mapping(
+                opt_cfg.get("space"), "stage4.optuna.space"
+            )
+            if space_cfg:
+                opt_cfg["space"] = space_cfg
+            else:
+                opt_cfg.pop("space", None)
+        s4_cfg["optuna"] = opt_cfg
+    norm_cfg["stage4"] = s4_cfg
+    return norm_cfg
+
+
 def _resolve_lgb_bagging_params(lgb_cfg: Mapping[str, Any]) -> tuple[float, int]:
-    """Chuẩn hóa cặp `(subsample, subsample_freq)` và kiểm tra mâu thuẫn alias LightGBM."""
+    """Chuẩn hóa cặp `(subsample, subsample_freq)` và xác thực chặt miền/kiểu & mâu thuẫn alias."""
     has_sub = "subsample" in lgb_cfg and lgb_cfg["subsample"] is not None
     has_bf = "bagging_fraction" in lgb_cfg and lgb_cfg["bagging_fraction"] is not None
     if has_sub and has_bf:
-        sub_v = float(lgb_cfg["subsample"])
-        bf_v = float(lgb_cfg["bagging_fraction"])
+        sub_v = _validate_lgb_subsample(lgb_cfg["subsample"], "subsample")
+        bf_v = _validate_lgb_subsample(lgb_cfg["bagging_fraction"], "bagging_fraction")
         if abs(sub_v - bf_v) > 1e-12:
             raise ValueError(
                 f"Conflicting LightGBM row-subsampling aliases: "
@@ -1329,17 +2057,17 @@ def _resolve_lgb_bagging_params(lgb_cfg: Mapping[str, Any]) -> tuple[float, int]
             )
         subsample = sub_v
     elif has_sub:
-        subsample = float(lgb_cfg["subsample"])
+        subsample = _validate_lgb_subsample(lgb_cfg["subsample"], "subsample")
     elif has_bf:
-        subsample = float(lgb_cfg["bagging_fraction"])
+        subsample = _validate_lgb_subsample(lgb_cfg["bagging_fraction"], "bagging_fraction")
     else:
         subsample = 0.8
 
     has_sf = "subsample_freq" in lgb_cfg and lgb_cfg["subsample_freq"] is not None
     has_freq = "bagging_freq" in lgb_cfg and lgb_cfg["bagging_freq"] is not None
     if has_sf and has_freq:
-        sf_v = int(lgb_cfg["subsample_freq"])
-        freq_v = int(lgb_cfg["bagging_freq"])
+        sf_v = _validate_lgb_bagging_freq(lgb_cfg["subsample_freq"], "subsample_freq")
+        freq_v = _validate_lgb_bagging_freq(lgb_cfg["bagging_freq"], "bagging_freq")
         if sf_v != freq_v:
             raise ValueError(
                 f"Conflicting LightGBM bagging-frequency aliases: "
@@ -1347,19 +2075,72 @@ def _resolve_lgb_bagging_params(lgb_cfg: Mapping[str, Any]) -> tuple[float, int]
             )
         subsample_freq = sf_v
     elif has_sf:
-        subsample_freq = int(lgb_cfg["subsample_freq"])
+        subsample_freq = _validate_lgb_bagging_freq(lgb_cfg["subsample_freq"], "subsample_freq")
     elif has_freq:
-        subsample_freq = int(lgb_cfg["bagging_freq"])
+        subsample_freq = _validate_lgb_bagging_freq(lgb_cfg["bagging_freq"], "bagging_freq")
     else:
-        # Mặc định kích hoạt bagging mỗi vòng khi subsample < 1.0, tắt khi subsample >= 1.0.
+        # Mặc định kích hoạt bagging mỗi vòng khi subsample < 1.0, tắt khi subsample == 1.0.
         subsample_freq = 1 if subsample < 1.0 else 0
 
-    # Trong LightGBM, khi subsample >= 1.0 (100% số hàng) việc lấy mẫu hàng không hoạt động;
-    # chuẩn hóa subsample_freq = 0 để ghi đè `subsample: 1.0` trên baseline.yaml đồng nhất ngữ cảnh.
+    # Trong LightGBM, khi subsample == 1.0 (100% số hàng) việc lấy mẫu hàng không hoạt động;
+    # chuẩn hóa subsample_freq = 0 sau khi đã xác thực miền và kiểm tra xung đột alias.
     if subsample >= 1.0:
         subsample_freq = 0
 
     return subsample, subsample_freq
+
+
+def _canonicalize_lgb_bagging_cfg(lgb_cfg: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Xác thực và chuẩn hóa alias bagging trong bản sao từ điển cấu hình LightGBM."""
+    canon = _validate_optional_mapping(lgb_cfg, "lgb_cfg")
+    sub, sf = _resolve_lgb_bagging_params(canon)
+    canon.pop("bagging_fraction", None)
+    canon.pop("bagging_freq", None)
+    canon["subsample"] = sub
+    canon["subsample_freq"] = sf
+    return canon
+
+
+def _validate_optuna_bagging_space(
+    opt_cfg: Any,
+    base_lgb_params: Mapping[str, Any] | None,
+) -> tuple[float, float, list[int]]:
+    """Xác thực `base_lgb_params` và không gian `subsample`/`subsample_freq` cho Optuna."""
+    base_map = _validate_optional_mapping(base_lgb_params, "base_lgb_params")
+    _resolve_lgb_bagging_params(base_map)
+    opt_map = _validate_optional_mapping(opt_cfg, "stage4.optuna")
+    space = _validate_optional_mapping(opt_map.get("space"), "stage4.optuna.space")
+
+    raw_sub = space["subsample"] if "subsample" in space else (0.65, 0.95)
+    if isinstance(raw_sub, (str, bytes, bytearray)) or not isinstance(raw_sub, Sequence):
+        raise ValueError(
+            "stage4.optuna.space.subsample must be a 2-element sequence [lo, hi], "
+            f"got {type(raw_sub).__name__} {raw_sub!r}"
+        )
+    if len(raw_sub) != 2:
+        raise ValueError(
+            "stage4.optuna.space.subsample must have length 2 [lo, hi], "
+            f"got length {len(raw_sub)}: {raw_sub!r}"
+        )
+    ss_lo = _validate_lgb_subsample(raw_sub[0], "stage4.optuna.space.subsample[0]")
+    ss_hi = _validate_lgb_subsample(raw_sub[1], "stage4.optuna.space.subsample[1]")
+    if ss_lo > ss_hi:
+        raise ValueError(
+            f"stage4.optuna.space.subsample lower bound ({ss_lo}) > upper bound ({ss_hi})"
+        )
+
+    raw_sf = space["subsample_freq"] if "subsample_freq" in space else [0, 1]
+    if isinstance(raw_sf, (str, bytes, bytearray)) or not isinstance(raw_sf, Sequence):
+        raise ValueError(
+            "stage4.optuna.space.subsample_freq must be a non-empty sequence of integers, "
+            f"got {type(raw_sf).__name__} {raw_sf!r}"
+        )
+    sf_choices = [
+        _validate_lgb_bagging_freq(v, "stage4.optuna.space.subsample_freq") for v in raw_sf
+    ]
+    if len(sf_choices) == 0:
+        raise ValueError("stage4.optuna.space.subsample_freq must be non-empty")
+    return ss_lo, ss_hi, sf_choices
 
 
 def _build_lgb_train_params(lgb_cfg: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
@@ -1566,8 +2347,10 @@ def run_e00_seasonal_naive(
     seasonality = int(t1_cfg.get("seasonality", 7))
     fallback_seasonality = int(t1_cfg.get("fallback_seasonality", 28))
     clip_min = float(t1_cfg.get("clip_min", 0.0))
+    cv_cfg = _validate_optional_mapping(cfg.get("cv"), "cv")
+    _resolve_cv_embargo_days({"cv": cv_cfg})
     weight_window_days = validate_positive_int_config(
-        cfg.get("cv", {}).get("weight_window_days", M5_FORECAST_HORIZON),
+        cv_cfg.get("weight_window_days", M5_FORECAST_HORIZON),
         "weight_window_days",
     )
 
@@ -1582,59 +2365,64 @@ def run_e00_seasonal_naive(
     fold_wrmsse: list[float] = []
     fold_level_wrmsse: dict[int, dict[int, float]] = {}
     fold_train_means: list[float] = []
-
-    for f_pos, split in enumerate(fold_splits):
-        tr_idx = split["train_idx"]
-        va_idx = split["val_idx"]
-        tr_sales = sales_mat[:, tr_idx]
-        tr_prices = price_mat[:, tr_idx]
-        va_true = sales_mat[:, va_idx]
-
-        pred_mat = predict_seasonal_naive_matrix(
-            train_sales_2d=tr_sales,
-            train_days=split["train_days"],
-            val_days=split["val_days"],
-            seasonality=seasonality,
-            clip_min=clip_min,
-        )
-        oof_primary[f_pos] = pred_mat.astype(np.float32)
-        eval_res = evaluator.evaluate_fold(
-            train_sales_2d=tr_sales,
-            train_prices_2d=tr_prices,
-            val_true_2d=va_true,
-            val_pred_2d=pred_mat,
-            weight_window_days=weight_window_days,
-        )
-        fold_wrmsse.append(float(eval_res["wrmsse"]))
-        fold_level_wrmsse[int(split["fold"])] = eval_res["level_wrmsse"]
-        fold_train_means.append(float(np.mean(tr_sales)))
-        ram_tracker.sample()
-
-    train_time_sec = float(time.perf_counter() - t_start)
-
-    # Chạy thêm tham chiếu seasonality=28 (không tính vào thời gian chạy chính của s=7).
     oof_fallback = np.empty((n_folds, n_series, horizon), dtype=np.float32)
     fallback_fold_wrmsse: list[float] = []
-    for f_pos, split in enumerate(fold_splits):
-        tr_idx = split["train_idx"]
-        va_idx = split["val_idx"]
-        pred_fb = predict_seasonal_naive_matrix(
-            train_sales_2d=sales_mat[:, tr_idx],
-            train_days=split["train_days"],
-            val_days=split["val_days"],
-            seasonality=fallback_seasonality,
-            clip_min=clip_min,
-        )
-        oof_fallback[f_pos] = pred_fb.astype(np.float32)
-        fb_eval = evaluator.evaluate_fold(
-            train_sales_2d=sales_mat[:, tr_idx],
-            train_prices_2d=price_mat[:, tr_idx],
-            val_true_2d=sales_mat[:, va_idx],
-            val_pred_2d=pred_fb,
-            weight_window_days=weight_window_days,
-        )
-        fallback_fold_wrmsse.append(float(fb_eval["wrmsse"]))
-        ram_tracker.sample()
+
+    try:
+        for f_pos, split in enumerate(fold_splits):
+            tr_idx = split["train_idx"]
+            va_idx = split["val_idx"]
+            tr_sales = sales_mat[:, tr_idx]
+            tr_prices = price_mat[:, tr_idx]
+            va_true = sales_mat[:, va_idx]
+
+            pred_mat = predict_seasonal_naive_matrix(
+                train_sales_2d=tr_sales,
+                train_days=split["train_days"],
+                val_days=split["val_days"],
+                seasonality=seasonality,
+                clip_min=clip_min,
+            )
+            oof_primary[f_pos] = pred_mat.astype(np.float32)
+            eval_res = evaluator.evaluate_fold(
+                train_sales_2d=tr_sales,
+                train_prices_2d=tr_prices,
+                val_true_2d=va_true,
+                val_pred_2d=pred_mat,
+                weight_window_days=weight_window_days,
+            )
+            fold_wrmsse.append(float(eval_res["wrmsse"]))
+            fold_level_wrmsse[int(split["fold"])] = eval_res["level_wrmsse"]
+            fold_train_means.append(float(np.mean(tr_sales)))
+            ram_tracker.sample()
+
+        train_time_sec = float(time.perf_counter() - t_start)
+
+        # Chạy thêm tham chiếu seasonality=28 (tách riêng `fallback_time_sec`, không gộp vào s=7).
+        t_fb_start = time.perf_counter()
+        for f_pos, split in enumerate(fold_splits):
+            tr_idx = split["train_idx"]
+            va_idx = split["val_idx"]
+            pred_fb = predict_seasonal_naive_matrix(
+                train_sales_2d=sales_mat[:, tr_idx],
+                train_days=split["train_days"],
+                val_days=split["val_days"],
+                seasonality=fallback_seasonality,
+                clip_min=clip_min,
+            )
+            oof_fallback[f_pos] = pred_fb.astype(np.float32)
+            fb_eval = evaluator.evaluate_fold(
+                train_sales_2d=sales_mat[:, tr_idx],
+                train_prices_2d=price_mat[:, tr_idx],
+                val_true_2d=sales_mat[:, va_idx],
+                val_pred_2d=pred_fb,
+                weight_window_days=weight_window_days,
+            )
+            fallback_fold_wrmsse.append(float(fb_eval["wrmsse"]))
+            ram_tracker.sample()
+        fallback_time_sec = float(time.perf_counter() - t_fb_start)
+    finally:
+        ram_tracker.stop()
 
     if not fold_wrmsse:
         raise ValueError("[E00] fold_wrmsse must be non-empty before saving artifacts.")
@@ -1649,15 +2437,45 @@ def run_e00_seasonal_naive(
     val_std = float(np.std(fold_wrmsse))
     fb_mean = float(np.mean(fallback_fold_wrmsse))
     fb_std = float(np.std(fallback_fold_wrmsse))
+
+    ok_primary, reason_primary = validate_oof_array(oof_primary, require_non_negative=True)
+    if not ok_primary:
+        raise ValueError(f"[E00] Invalid primary OOF predictions before saving: {reason_primary}")
+    ok_fb, reason_fb = validate_oof_array(oof_fallback, require_non_negative=True)
+    if not ok_fb:
+        raise ValueError(f"[E00] Invalid fallback OOF predictions before saving: {reason_fb}")
+
     min_pred = float(np.min(oof_primary))
     oof_mean = float(np.mean(oof_primary))
+    all_preds_finite = bool(np.isfinite(oof_primary).all())
+    thresholds = dict(cfg.get("satisficing_thresholds") or {})
+    e00_peak_ram: float | None = (
+        float(ram_tracker.peak_mb)
+        if (
+            ram_tracker.ram_status == "measured"
+            and ram_tracker.peak_mb is not None
+            and ram_tracker.peak_mb > 0.0
+        )
+        else None
+    )
+    sat = check_satisficing_metrics(
+        metrics={
+            "train_time_sec": float(train_time_sec),
+            "peak_ram_mb": e00_peak_ram,
+            "min_pred": min_pred,
+            "all_preds_finite": all_preds_finite,
+            "runtime_status": "measured",
+            "ram_status": ram_tracker.ram_status,
+        },
+        thresholds=thresholds,
+    )
 
     paths.models_dir.mkdir(parents=True, exist_ok=True)
     oof_path = paths.models_dir / f"oof_e00_seasonal_naive_{seasonality}.npy"
     fb_oof_path = paths.models_dir / f"oof_e00_seasonal_naive_{fallback_seasonality}.npy"
     meta_path = paths.models_dir / "e00_seasonal_naive_meta.json"
-    np.save(oof_path, oof_primary)
-    np.save(fb_oof_path, oof_fallback)
+    _atomic_save_npy(oof_path, oof_primary)
+    _atomic_save_npy(fb_oof_path, oof_fallback)
     oof_sha256 = compute_file_sha256(oof_path)
     fb_oof_sha256 = compute_file_sha256(fb_oof_path)
 
@@ -1669,6 +2487,12 @@ def run_e00_seasonal_naive(
         seasonality=seasonality,
         clip_min=clip_min,
         weight_window_days=weight_window_days,
+    )
+
+    e00_rb = compute_experiment_runtime_breakdown(
+        "E00",
+        {"train_time_sec": train_time_sec, "runtime_status": "measured"},
+        resource_metrics_origin="measured_in_run",
     )
 
     result: dict[str, Any] = {
@@ -1685,11 +2509,19 @@ def run_e00_seasonal_naive(
         "fallback_val_wrmsse_mean": fb_mean,
         "fallback_val_wrmsse_std": fb_std,
         "fallback_fold_wrmsse": fallback_fold_wrmsse,
+        "fallback_time_sec": fallback_time_sec,
         "train_time_sec": train_time_sec,
-        "peak_ram_mb": float(ram_tracker.peak_mb),
+        "peak_ram_mb": e00_peak_ram,
+        "runtime_status": "measured",
+        "ram_status": ram_tracker.ram_status,
+        "ram_unit": ram_tracker.ram_unit,
+        "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
+        "runtime_breakdown": e00_rb,
         "min_pred": min_pred,
         "oof_mean": oof_mean,
-        "all_preds_finite": bool(np.isfinite(oof_primary).all()),
+        "all_preds_finite": all_preds_finite,
+        "satisficing": sat,
         "train_mean_5fold": float(np.mean(fold_train_means)),
         "fold_schedule": e00_ctx["fold_schedule"],
         "sku_order_sha256": evaluator.sku_order_sha256,
@@ -1705,6 +2537,8 @@ def run_e00_seasonal_naive(
         "metric_version": WRMSSE_METRIC_VERSION,
         "structural_zero_version": "disabled",
         "cv_protocol_version": TEMPORAL_CV_PROTOCOL_VERSION,
+        "cache_artifact_contract_version": CACHE_ARTIFACT_CONTRACT_VERSION,
+        "log_to_csv": bool(log_to_csv),
         "meta_path": str(meta_path),
     }
 
@@ -1725,7 +2559,7 @@ def run_e00_seasonal_naive(
             val_wrmsse_mean=val_mean,
             val_wrmsse_std=val_std,
             train_time_sec=train_time_sec,
-            peak_ram_mb=float(ram_tracker.peak_mb),
+            peak_ram_mb=e00_peak_ram,
             decision="baseline",
             notes=notes,
         )
@@ -1760,10 +2594,12 @@ def run_e01_lightgbm_baseline(
         e00_val_wrmsse_mean = _validate_reference_wrmsse(
             e00_val_wrmsse_mean, "E01", "E00"
         )
+    cv_cfg = _validate_optional_mapping(cfg.get("cv"), "cv")
+    e01_embargo = _resolve_cv_embargo_days({"cv": cv_cfg})
     lgb_cfg = cfg.get("baseline", {}).get("tier2_lightgbm_tweedie", {})
     params, n_estimators, early_stopping_rounds = _build_lgb_train_params(lgb_cfg)
     weight_window_days = validate_positive_int_config(
-        cfg.get("cv", {}).get("weight_window_days", M5_FORECAST_HORIZON),
+        cv_cfg.get("weight_window_days", M5_FORECAST_HORIZON),
         "weight_window_days",
     )
     model_name = str(lgb_cfg.get("model_name", "lightgbm_tweedie"))
@@ -1774,7 +2610,7 @@ def run_e01_lightgbm_baseline(
     n_series = int(sales_mat.shape[0])
     horizon = int(len(fold_splits[0]["val_days"]))
 
-    ram_tracker = PeakRamTracker(include_os_peak=True)
+    ram_tracker = PeakRamTracker(include_os_peak=False)
     t_start = time.perf_counter()
 
     oof_preds = np.empty((n_folds, n_series, horizon), dtype=np.float32)
@@ -1791,127 +2627,135 @@ def run_e01_lightgbm_baseline(
     paths.models_dir.mkdir(parents=True, exist_ok=True)
     cat_indices = list(E01_CATEGORICAL_INDICES)
 
-    for f_pos, split in enumerate(fold_splits):
-        t_fold = time.perf_counter()
-        fold_id = int(split["fold"])
-        tr_idx = split["train_idx"]
-        va_idx = split["val_idx"]
-        n_va = len(va_idx)
+    try:
+        for f_pos, split in enumerate(fold_splits):
+            t_fold = time.perf_counter()
+            fold_id = int(split["fold"])
+            tr_idx = split["train_idx"]
+            va_idx = split["val_idx"]
+            n_va = len(va_idx)
 
-        # Giao thức kiểm định v3: dừng sớm CHỈ trên inner_val nằm trong outer train,
-        # sau đó refit trên toàn bộ outer train với số cây đã chọn và dự báo outer val 1 lần.
-        in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, horizon=n_va)
+            # Giao thức kiểm định v3: dừng sớm CHỈ trên inner_val nằm trong outer train,
+            # sau đó refit trên toàn bộ outer train với số cây đã chọn và dự báo outer val 1 lần.
+            in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, horizon=n_va)
 
-        # Bước 1: Dừng sớm nội bộ trên (inner_train -> inner_val).
-        feature_builder.fit_fold_vocab(in_tr_idx)
-        X_in_tr = feature_builder.build_matrix(in_tr_idx)
-        y_in_tr = sales_mat[:, in_tr_idx].T.reshape(-1)
-        d_in_tr = lgb.Dataset(
-            X_in_tr,
-            label=y_in_tr,
-            params=params,
-            feature_name=list(E01_FEATURE_NAMES),
-            categorical_feature=cat_indices,
-            free_raw_data=True,
-        ).construct()
-        del X_in_tr, y_in_tr
-        gc.collect()
-        ram_tracker.sample()
+            # Bước 1: Dừng sớm nội bộ trên (inner_train -> inner_val).
+            feature_builder.fit_fold_vocab(in_tr_idx)
+            X_in_tr = feature_builder.build_matrix(in_tr_idx)
+            y_in_tr = sales_mat[:, in_tr_idx].T.reshape(-1)
+            d_in_tr = lgb.Dataset(
+                X_in_tr,
+                label=y_in_tr,
+                params=params,
+                feature_name=list(E01_FEATURE_NAMES),
+                categorical_feature=cat_indices,
+                free_raw_data=True,
+            ).construct()
+            del X_in_tr, y_in_tr
+            gc.collect()
+            ram_tracker.sample()
 
-        X_in_va = feature_builder.build_matrix(in_va_idx)
-        y_in_va = sales_mat[:, in_va_idx].T.reshape(-1)
-        d_in_va = lgb.Dataset(
-            X_in_va,
-            label=y_in_va,
-            reference=d_in_tr,
-            params=params,
-            feature_name=list(E01_FEATURE_NAMES),
-            categorical_feature=cat_indices,
-            free_raw_data=False,
-        ).construct()
-        ram_tracker.sample()
+            X_in_va = feature_builder.build_matrix(in_va_idx)
+            y_in_va = sales_mat[:, in_va_idx].T.reshape(-1)
+            d_in_va = lgb.Dataset(
+                X_in_va,
+                label=y_in_va,
+                reference=d_in_tr,
+                params=params,
+                feature_name=list(E01_FEATURE_NAMES),
+                categorical_feature=cat_indices,
+                free_raw_data=False,
+            ).construct()
+            ram_tracker.sample()
 
-        callbacks = [lgb.early_stopping(early_stopping_rounds, verbose=False)]
-        es_booster = lgb.train(
-            params=params,
-            train_set=d_in_tr,
-            num_boost_round=n_estimators,
-            valid_sets=[d_in_va],
-            valid_names=["inner_val"],
-            callbacks=callbacks,
-        )
-        best_iter = (
-            int(es_booster.best_iteration) if es_booster.best_iteration > 0 else n_estimators
-        )
-        fold_best_iterations.append(best_iter)
-        val_metric_dict = es_booster.best_score.get("inner_val", {})
-        metric_name = str(params["metric"])
-        fold_val_rmse.append(float(val_metric_dict.get(metric_name, np.nan)))
-        del d_in_tr, d_in_va, X_in_va, y_in_va, es_booster
-        gc.collect()
-        ram_tracker.sample()
+            callbacks = [lgb.early_stopping(early_stopping_rounds, verbose=False)]
+            es_booster = lgb.train(
+                params=params,
+                train_set=d_in_tr,
+                num_boost_round=n_estimators,
+                valid_sets=[d_in_va],
+                valid_names=["inner_val"],
+                callbacks=callbacks,
+            )
+            best_iter = (
+                int(es_booster.best_iteration) if es_booster.best_iteration > 0 else n_estimators
+            )
+            fold_best_iterations.append(best_iter)
+            val_metric_dict = es_booster.best_score.get("inner_val", {})
+            metric_name = str(params["metric"])
+            fold_val_rmse.append(float(val_metric_dict.get(metric_name, np.nan)))
+            del d_in_tr, d_in_va, X_in_va, y_in_va, es_booster
+            gc.collect()
+            ram_tracker.sample()
 
-        # Bước 2: Fit từ điển và huấn luyện lại trên toàn bộ outer train với đúng `best_iter` cây.
-        feature_builder.fit_fold_vocab(tr_idx)
-        X_tr = feature_builder.build_matrix(tr_idx)
-        y_tr = sales_mat[:, tr_idx].T.reshape(-1)
-        fold_train_mean = float(np.mean(y_tr))
-        fold_train_means.append(fold_train_mean)
-        ram_tracker.sample()
+            # Bước 2: Fit từ điển và huấn luyện lại trên toàn bộ outer train với `best_iter` cây.
+            feature_builder.fit_fold_vocab(tr_idx)
+            X_tr = feature_builder.build_matrix(tr_idx)
+            y_tr = sales_mat[:, tr_idx].T.reshape(-1)
+            fold_train_mean = float(np.mean(y_tr))
+            fold_train_means.append(fold_train_mean)
+            ram_tracker.sample()
 
-        dtrain = lgb.Dataset(
-            X_tr,
-            label=y_tr,
-            params=params,
-            feature_name=list(E01_FEATURE_NAMES),
-            categorical_feature=cat_indices,
-            free_raw_data=True,
-        ).construct()
-        # Giải phóng ngay mảng raw float32 sau khi LightGBM hoàn tất binning để giảm đỉnh RAM.
-        del X_tr, y_tr
-        gc.collect()
-        ram_tracker.sample()
+            dtrain = lgb.Dataset(
+                X_tr,
+                label=y_tr,
+                params=params,
+                feature_name=list(E01_FEATURE_NAMES),
+                categorical_feature=cat_indices,
+                free_raw_data=True,
+            ).construct()
+            # Giải phóng ngay mảng raw float32 sau khi LightGBM hoàn tất binning để giảm đỉnh RAM.
+            del X_tr, y_tr
+            gc.collect()
+            ram_tracker.sample()
 
-        booster = lgb.train(
-            params=params,
-            train_set=dtrain,
-            num_boost_round=best_iter,
-        )
-        ram_tracker.sample()
+            booster = lgb.train(
+                params=params,
+                train_set=dtrain,
+                num_boost_round=best_iter,
+            )
+            ram_tracker.sample()
 
-        # Bước 3: Chỉ tạo đặc trưng X_va (tuyệt đối không truyền nhãn y_va vào mô hình).
-        X_va = feature_builder.build_matrix(va_idx)
-        if f_pos == 0:
-            # Lưu trung bình dự đoán vòng cây đầu tiên để kiểm định Sanity Check #1.
-            init_pred = np.clip(booster.predict(X_va, num_iteration=1), 0.0, None)
-            fold0_init_pred_mean = float(np.mean(init_pred))
-            fold0_train_mean = fold_train_mean
+            # Bước 3: Chỉ tạo đặc trưng X_va (tuyệt đối không truyền nhãn y_va vào mô hình).
+            X_va = feature_builder.build_matrix(va_idx)
+            if f_pos == 0:
+                # Lưu trung bình dự đoán vòng cây đầu tiên để kiểm định Sanity Check #1.
+                init_pred = np.clip(booster.predict(X_va, num_iteration=1), 0.0, None)
+                fold0_init_pred_mean = float(np.mean(init_pred))
+                fold0_train_mean = fold_train_mean
 
-        raw_pred = booster.predict(X_va, num_iteration=best_iter)
-        clipped_pred = np.clip(raw_pred, 0.0, None)
-        pred_2d = clipped_pred.reshape(n_va, n_series).T
-        oof_preds[f_pos] = pred_2d.astype(np.float32)
+            raw_pred = booster.predict(X_va, num_iteration=best_iter)
+            clipped_pred = np.clip(raw_pred, 0.0, None)
+            pred_2d = clipped_pred.reshape(n_va, n_series).T
+            oof_preds[f_pos] = pred_2d.astype(np.float32)
 
-        eval_res = evaluator.evaluate_fold(
-            train_sales_2d=sales_mat[:, tr_idx],
-            train_prices_2d=price_mat[:, tr_idx],
-            val_true_2d=sales_mat[:, va_idx],
-            val_pred_2d=pred_2d,
-            weight_window_days=weight_window_days,
-        )
-        fold_wrmsse.append(float(eval_res["wrmsse"]))
-        fold_level_wrmsse[fold_id] = eval_res["level_wrmsse"]
+            eval_res = evaluator.evaluate_fold(
+                train_sales_2d=sales_mat[:, tr_idx],
+                train_prices_2d=price_mat[:, tr_idx],
+                val_true_2d=sales_mat[:, va_idx],
+                val_pred_2d=pred_2d,
+                weight_window_days=weight_window_days,
+            )
+            fold_wrmsse.append(float(eval_res["wrmsse"]))
+            fold_level_wrmsse[fold_id] = eval_res["level_wrmsse"]
 
-        model_file = paths.models_dir / f"e01_lgbm_fold_{fold_id}.txt"
-        booster.save_model(str(model_file), num_iteration=best_iter)
-        model_files.append(str(model_file))
+            model_file = paths.models_dir / f"e01_lgbm_fold_{fold_id}.txt"
+            _atomic_save_model_file(
+                model_file,
+                lambda tmp_p, _b=booster, _bi=best_iter: _b.save_model(
+                    str(tmp_p), num_iteration=_bi
+                ),
+            )
+            model_files.append(str(model_file))
 
-        fold_times_sec.append(float(time.perf_counter() - t_fold))
-        del dtrain, X_va, booster
-        gc.collect()
-        ram_tracker.sample()
+            fold_times_sec.append(float(time.perf_counter() - t_fold))
+            del dtrain, X_va, booster
+            gc.collect()
+            ram_tracker.sample()
 
-    train_time_sec = float(time.perf_counter() - t_start)
+        train_time_sec = float(time.perf_counter() - t_start)
+    finally:
+        ram_tracker.stop()
     if not fold_wrmsse:
         raise ValueError("[E01] fold_wrmsse must be non-empty before saving artifacts.")
     for f_idx, f_score in enumerate(fold_wrmsse):
@@ -1923,12 +2767,39 @@ def run_e01_lightgbm_baseline(
 
     val_mean = float(np.mean(fold_wrmsse))
     val_std = float(np.std(fold_wrmsse))
+
+    ok_oof, reason_oof = validate_oof_array(oof_preds, require_non_negative=True)
+    if not ok_oof:
+        raise ValueError(f"[E01] Invalid OOF predictions before saving: {reason_oof}")
+
     min_pred = float(np.min(oof_preds))
     oof_mean = float(np.mean(oof_preds))
+    all_preds_finite = bool(np.isfinite(oof_preds).all())
+    thresholds = dict(cfg.get("satisficing_thresholds") or {})
+    e01_peak_ram: float | None = (
+        float(ram_tracker.peak_mb)
+        if (
+            ram_tracker.ram_status == "measured"
+            and ram_tracker.peak_mb is not None
+            and ram_tracker.peak_mb > 0.0
+        )
+        else None
+    )
+    sat = check_satisficing_metrics(
+        metrics={
+            "train_time_sec": float(train_time_sec),
+            "peak_ram_mb": e01_peak_ram,
+            "min_pred": min_pred,
+            "all_preds_finite": all_preds_finite,
+            "runtime_status": "measured",
+            "ram_status": ram_tracker.ram_status,
+        },
+        thresholds=thresholds,
+    )
 
     oof_path = paths.models_dir / "oof_e01_lightgbm_tweedie.npy"
     meta_path = paths.models_dir / "e01_lightgbm_tweedie_meta.json"
-    np.save(oof_path, oof_preds)
+    _atomic_save_npy(oof_path, oof_preds)
     oof_sha256 = compute_file_sha256(oof_path)
 
     if e00_val_wrmsse_mean is None:
@@ -1942,7 +2813,6 @@ def run_e01_lightgbm_baseline(
 
     e01_d_nums = [int(str(c).split("_", 1)[1]) for c in feature_builder.day_cols]
     e01_seed = int(params.get("random_state", cfg.get("project", {}).get("seed", DEFAULT_SEED)))
-    e01_embargo = int(cfg.get("cv", {}).get("embargo_days", 0))
     e01_fp_cache = DatasetFingerprintCache(
         sales_val_df=feature_builder.sales_val_df,
         sales_mat=sales_mat,
@@ -1973,6 +2843,12 @@ def run_e01_lightgbm_baseline(
         include_weight_window_in_fit=False,
     )
 
+    e01_rb = compute_experiment_runtime_breakdown(
+        "E01",
+        {"train_time_sec": train_time_sec, "runtime_status": "measured"},
+        resource_metrics_origin="measured_in_run",
+    )
+
     result: dict[str, Any] = {
         "exp_id": "E01",
         "model_name": model_name,
@@ -1984,12 +2860,19 @@ def run_e01_lightgbm_baseline(
         "fold_val_rmse": fold_val_rmse,
         "fold_times_sec": fold_times_sec,
         "train_time_sec": train_time_sec,
-        "peak_ram_mb": float(ram_tracker.peak_mb),
+        "peak_ram_mb": e01_peak_ram,
+        "runtime_status": "measured",
+        "ram_status": ram_tracker.ram_status,
+        "ram_unit": ram_tracker.ram_unit,
+        "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
+        "runtime_breakdown": e01_rb,
         "runtime_profile": runtime_profile,
         "configured_max_ram_mb": max_ram_mb_cfg,
         "min_pred": min_pred,
         "oof_mean": oof_mean,
-        "all_preds_finite": bool(np.isfinite(oof_preds).all()),
+        "all_preds_finite": all_preds_finite,
+        "satisficing": sat,
         "fold0_init_pred_mean": fold0_init_pred_mean,
         "fold0_train_mean": fold0_train_mean,
         "train_mean_5fold": float(np.mean(fold_train_means)),
@@ -2012,11 +2895,15 @@ def run_e01_lightgbm_baseline(
         "metric_version": WRMSSE_METRIC_VERSION,
         "structural_zero_version": "disabled",
         "cv_protocol_version": TEMPORAL_CV_PROTOCOL_VERSION,
+        "cache_artifact_contract_version": CACHE_ARTIFACT_CONTRACT_VERSION,
+        "log_to_csv": bool(log_to_csv),
         "early_stopping_source": "inner_val",
         "oof_path": str(oof_path),
         "oof_sha256": oof_sha256,
         "fingerprint_algorithm": OOF_FINGERPRINT_ALGORITHM,
+        "save_models": True,
         "model_files": model_files,
+        "model_files_sha256": [compute_file_sha256(Path(p)) for p in model_files],
         "meta_path": str(meta_path),
     }
 
@@ -2046,7 +2933,7 @@ def run_e01_lightgbm_baseline(
             val_wrmsse_mean=val_mean,
             val_wrmsse_std=val_std,
             train_time_sec=train_time_sec,
-            peak_ram_mb=float(ram_tracker.peak_mb),
+            peak_ram_mb=e01_peak_ram,
             decision=decision,
             notes=notes,
             reference_exp_id=e01_ref_exp_id,
@@ -2368,8 +3255,7 @@ def run_stage3_sanity_checks(
 
     paths.reports_dir.mkdir(parents=True, exist_ok=True)
     report_path = paths.reports_dir / "stage3_sanity_checks.json"
-    with report_path.open("w", encoding="utf-8") as fh:
-        json.dump(report, fh, indent=2, ensure_ascii=False)
+    _atomic_write_json(report_path, report)
     report["report_path"] = str(report_path)
     return report
 
@@ -2415,7 +3301,7 @@ def run_training(
             f"Locked folds file not found at {folds_path}. "
             "Run `python -m m5_forecasting --stage data` first to prepare folds.csv."
         )
-    embargo_days = int(cfg.get("cv", {}).get("embargo_days", 0))
+    embargo_days = _resolve_cv_embargo_days(cfg)
     folds_df = validate_locked_folds_frame(
         pd.read_csv(folds_path),
         valid_end_day=valid_end_day,
@@ -2468,20 +3354,28 @@ def run_training(
     )
 
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
+
+    def _build_stage3_sat_metrics(res_dict: Mapping[str, Any]) -> dict[str, Any]:
+        rt_val = res_dict.get("train_time_sec")
+        rm_val = res_dict.get("peak_ram_mb")
+        payload: dict[str, Any] = {
+            "train_time_sec": (None if rt_val is None else float(rt_val)),
+            "peak_ram_mb": (None if rm_val is None else float(rm_val)),
+            "min_pred": float(res_dict["min_pred"]),
+            "all_preds_finite": bool(res_dict.get("all_preds_finite", False)),
+        }
+        if rt_val is None or "runtime_status" in res_dict:
+            payload["runtime_status"] = res_dict.get("runtime_status", "unavailable")
+        if rm_val is None or "ram_status" in res_dict:
+            payload["ram_status"] = res_dict.get("ram_status", "unavailable")
+        return payload
+
     sat_e00 = check_satisficing_metrics(
-        metrics={
-            "train_time_sec": float(e00_result["train_time_sec"]),
-            "peak_ram_mb": float(e00_result["peak_ram_mb"]),
-            "min_pred": float(e00_result["min_pred"]),
-        },
+        metrics=_build_stage3_sat_metrics(e00_result),
         thresholds=thresholds,
     )
     sat_e01 = check_satisficing_metrics(
-        metrics={
-            "train_time_sec": float(e01_result["train_time_sec"]),
-            "peak_ram_mb": float(e01_result["peak_ram_mb"]),
-            "min_pred": float(e01_result["min_pred"]),
-        },
+        metrics=_build_stage3_sat_metrics(e01_result),
         thresholds=thresholds,
     )
 
@@ -2823,45 +3717,138 @@ def _causal_rolling_max(shifted_2d: np.ndarray, window: int, chunk_days: int = 2
     return out
 
 
+def validate_direct_forecast_lag_bounds(
+    lags: Sequence[int],
+    min_lag: Any,
+    *,
+    fold_splits: Sequence[Mapping[str, Any]] | None = None,
+    d_nums: Sequence[int] | np.ndarray | None = None,
+    horizon: Any | None = None,
+    embargo_days: Any = 0,
+) -> int:
+    """Xác thực cận dưới trễ nhân quả (`min_lag`, `lags`) cho dự báo trực tiếp."""
+    min_lag_int = validate_positive_int_config(min_lag, "min_lag")
+    if isinstance(lags, (str, bytes, Mapping)) or not isinstance(lags, (Sequence, np.ndarray)):
+        raise ValueError(
+            f"lags must be a non-empty sequence of positive integers, got {type(lags).__name__}"
+        )
+    lags_tuple = tuple(validate_positive_int_config(v, "lags") for v in lags)
+    if not lags_tuple:
+        raise ValueError("Causal violation (L3.1): lags must not be empty")
+    if min(lags_tuple) < min_lag_int:
+        raise ValueError(
+            f"Causal violation (L3.1): lags={lags_tuple} must have "
+            f"min(lags) >= min_lag={min_lag_int}"
+        )
+
+    required_candidates: list[int] = []
+    if horizon is not None:
+        h_int = validate_positive_int_config(horizon, "horizon")
+        e_int = validate_nonneg_int_config(embargo_days, "cv.embargo_days")
+        required_candidates.append(h_int + e_int)
+
+    if fold_splits is not None:
+        d_arr = np.asarray(d_nums, dtype=np.int64) if d_nums is not None else None
+        for sp in fold_splits:
+            tr_idx = np.asarray(sp["train_idx"], dtype=np.int64)
+            va_idx = np.asarray(sp["val_idx"], dtype=np.int64)
+            if tr_idx.size == 0 or va_idx.size == 0:
+                raise ValueError(
+                    f"Fold {sp.get('fold', '?')} must have non-empty train_idx and val_idx"
+                )
+            idx_gap = int(np.max(va_idx)) - int(np.max(tr_idx))
+            if idx_gap < 1:
+                raise ValueError(
+                    f"Causal split violation on fold {sp.get('fold', '?')}: "
+                    f"max(val_idx)={int(np.max(va_idx))} must be > "
+                    f"max(train_idx)={int(np.max(tr_idx))}"
+                )
+            required_candidates.append(idx_gap)
+
+            if d_arr is not None:
+                max_tr_day = int(np.max(d_arr[tr_idx]))
+                max_va_day = int(np.max(d_arr[va_idx]))
+                day_gap = max_va_day - max_tr_day
+                if day_gap < 1:
+                    raise ValueError(
+                        f"Causal day split violation on fold {sp.get('fold', '?')}: "
+                        f"max(val_day)={max_va_day} must be > max(train_day)={max_tr_day}"
+                    )
+                required_candidates.append(day_gap)
+            elif "train_days" in sp and "val_days" in sp:
+                tr_days_arr = np.asarray(sp["train_days"])
+                va_days_arr = np.asarray(sp["val_days"])
+                if (
+                    tr_days_arr.size > 0
+                    and va_days_arr.size > 0
+                    and np.issubdtype(tr_days_arr.dtype, np.integer)
+                    and np.issubdtype(va_days_arr.dtype, np.integer)
+                ):
+                    day_gap = int(np.max(va_days_arr)) - int(np.max(tr_days_arr))
+                    if day_gap < 1:
+                        raise ValueError(
+                            f"Causal day split violation on fold {sp.get('fold', '?')}: "
+                            f"max(val_days)={int(np.max(va_days_arr))} must be > "
+                            f"max(train_days)={int(np.max(tr_days_arr))}"
+                        )
+                    required_candidates.append(day_gap)
+
+    required_min_lag = max(required_candidates) if required_candidates else 1
+    if min_lag_int < required_min_lag or min(lags_tuple) < required_min_lag:
+        raise ValueError(
+            f"Causal lag leakage violation: direct forecast requires min_lag >= {required_min_lag} "
+            f"and min(lags) >= {required_min_lag}, got min_lag={min_lag_int}, lags={lags_tuple}."
+        )
+    return required_min_lag
+
+
 def compute_causal_lag_rolling_2d(
     sales_mat: np.ndarray,
     lags: tuple[int, ...] = DEFAULT_LAGS,
     min_lag: int = M5_FORECAST_HORIZON,
     rolling_windows: tuple[int, ...] = DEFAULT_ROLLING_WINDOWS,
     rolling_std_windows: tuple[int, ...] = DEFAULT_ROLLING_STD_WINDOWS,
+    required_min_lag: int = 1,
 ) -> dict[str, np.ndarray]:
     """Tính các đặc trưng trễ, thống kê trượt và gián đoạn nhân quả 2D (`L3.1` & `L3.2`).
 
-    Cưỡng chế `min_lag >= 1`, `min(lags) >= min_lag` (mặc định `28` cho dự báo trực tiếp M5) và
-    `rolling_windows` dương. Mọi phép dịch đều thực hiện độc lập trên từng hàng chuỗi `axis=1`,
-    bảo đảm không rò rỉ giữa các SKU (`L3.2`) và không nhìn dữ liệu sau `t - min_lag` (`L3.1`).
+    Cưỡng chế `min_lag >= required_min_lag >= 1`, `min(lags) >= min_lag` và `rolling_windows`
+    dương. Mọi phép dịch đều thực hiện độc lập trên từng hàng chuỗi `axis=1`, bảo đảm không
+    rò rỉ giữa các SKU (`L3.2`) và không nhìn dữ liệu sau `t - min_lag` (`L3.1`).
     """
-    if min_lag < 1:
-        raise ValueError(f"min_lag must be >= 1, got {min_lag}")
-    if not lags or min(lags) < min_lag:
+    req_min_lag = validate_positive_int_config(required_min_lag, "required_min_lag")
+    min_lag_int = validate_positive_int_config(min_lag, "min_lag")
+    if min_lag_int < req_min_lag:
+        raise ValueError(f"min_lag must be >= {req_min_lag}, got {min_lag_int}")
+    if isinstance(lags, (str, bytes, Mapping)) or not isinstance(lags, (Sequence, np.ndarray)):
         raise ValueError(
-            f"Causal violation (L3.1): lags={lags} must be non-empty with min(lags) >= {min_lag}"
+            f"lags must be a non-empty sequence of positive integers, got {type(lags).__name__}"
         )
-    if any(int(w) < 1 for w in rolling_windows):
-        raise ValueError(f"All rolling_windows must be >= 1, got {rolling_windows}")
+    lags_tuple = tuple(validate_positive_int_config(v, "lags") for v in lags)
+    if not lags_tuple or min(lags_tuple) < min_lag_int:
+        raise ValueError(
+            f"Causal violation (L3.1): lags={lags_tuple} must be non-empty with "
+            f"min(lags) >= {min_lag_int}"
+        )
+    rolling_tuple = tuple(
+        validate_positive_int_config(w, "rolling_windows") for w in rolling_windows
+    )
 
     sales_f32 = np.asarray(sales_mat, dtype=np.float32)
     if sales_f32.ndim != 2 or sales_f32.shape[0] == 0 or sales_f32.shape[1] == 0:
         raise ValueError(f"sales_mat must be a non-empty 2D array; got {sales_f32.shape}")
 
     _, n_days = sales_f32.shape
-    base_shifted = _shift_2d_causal(sales_f32, min_lag)
+    base_shifted = _shift_2d_causal(sales_f32, min_lag_int)
 
     feats: dict[str, np.ndarray] = {}
-    for lag in lags:
-        lag_i = int(lag)
+    for lag_i in lags_tuple:
         feats[f"lag_{lag_i}"] = (
-            base_shifted if lag_i == min_lag else _shift_2d_causal(sales_f32, lag_i)
+            base_shifted if lag_i == min_lag_int else _shift_2d_causal(sales_f32, lag_i)
         )
 
     std_set = {int(w) for w in rolling_std_windows}
-    for window in rolling_windows:
-        w_int = int(window)
+    for w_int in rolling_tuple:
         need_std = w_int in std_set
         rm, rs = _causal_rolling_mean_std(base_shifted, window=w_int, compute_std=need_std)
         feats[f"roll_mean_{w_int}"] = rm
@@ -2884,7 +3871,7 @@ def compute_causal_lag_rolling_2d(
     pos_day = np.where(sales_f32 > 0.0, day_grid, -1)
     last_pos = np.maximum.accumulate(pos_day, axis=1)
     gap_days = np.where(last_pos >= 0, day_grid - last_pos, np.nan).astype(np.float32)
-    feats["days_since_last_sale"] = _shift_2d_causal(gap_days, min_lag)
+    feats["days_since_last_sale"] = _shift_2d_causal(gap_days, min_lag_int)
     return feats
 
 
@@ -2892,13 +3879,20 @@ def compute_causal_trend_stockout_2d(
     sales_mat: np.ndarray,
     lag_cache: dict[str, np.ndarray],
     min_lag: int = M5_FORECAST_HORIZON,
+    required_min_lag: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Tính 4 đặc trưng xu hướng & nghi hết hàng nhân quả (`lag >= min_lag`, sạch `L3.1`/`L3.2`)."""
-    if int(min_lag) < M5_FORECAST_HORIZON:
-        raise ValueError(f"min_lag must be >= {M5_FORECAST_HORIZON}, got {min_lag}")
+    eff_req = (
+        M5_FORECAST_HORIZON
+        if required_min_lag is None
+        else validate_positive_int_config(required_min_lag, "required_min_lag")
+    )
+    min_lag_int = validate_positive_int_config(min_lag, "min_lag")
+    if min_lag_int < eff_req:
+        raise ValueError(f"min_lag must be >= {eff_req}, got {min_lag_int}")
 
     sales_f32 = np.asarray(sales_mat, dtype=np.float32)
-    base_shifted = _shift_2d_causal(sales_f32, min_lag)
+    base_shifted = _shift_2d_causal(sales_f32, min_lag_int)
     n_series, n_days = base_shifted.shape
 
     def _get_rm(window: int) -> np.ndarray:
@@ -3265,6 +4259,7 @@ class Stage4FeatureStore:
         rolling_windows: tuple[int, ...] = DEFAULT_ROLLING_WINDOWS,
         te_smoothing: float = 10.0,
         event_dist_cap: float = 30.0,
+        required_min_lag: int | None = None,
     ) -> None:
         """Khởi tạo bộ mã hóa tĩnh, vector lịch và cache lười cho các đặc trưng 2D."""
         self.sales_val_df = sales_val_df
@@ -3273,9 +4268,37 @@ class Stage4FeatureStore:
         self.price_mat = np.asarray(price_mat, dtype=np.float32)
         self.day_cols = list(day_cols)
         self.n_series, self.n_days = self.sales_mat.shape
-        self.lags = tuple(int(v) for v in lags)
-        self.min_lag = int(min_lag)
-        self.rolling_windows = tuple(int(w) for w in rolling_windows)
+        if isinstance(lags, (str, bytes, Mapping)) or not isinstance(lags, (Sequence, np.ndarray)):
+            raise ValueError(
+                f"lags must be a sequence of positive integers, got {type(lags).__name__}"
+            )
+        self.lags = tuple(validate_positive_int_config(v, "lags") for v in lags)
+        self.min_lag = validate_positive_int_config(min_lag, "min_lag")
+        if self.lags and min(self.lags) < self.min_lag:
+            raise ValueError(
+                f"Causal violation (L3.1): lags={self.lags} must have "
+                f"min(lags) >= min_lag={self.min_lag}"
+            )
+        if isinstance(rolling_windows, (str, bytes, Mapping)) or not isinstance(
+            rolling_windows, (Sequence, np.ndarray)
+        ):
+            raise ValueError(
+                "rolling_windows must be a sequence of positive integers, "
+                f"got {type(rolling_windows).__name__}"
+            )
+        self.rolling_windows = tuple(
+            validate_positive_int_config(w, "rolling_windows") for w in rolling_windows
+        )
+        if required_min_lag is not None:
+            req_ml = validate_positive_int_config(required_min_lag, "required_min_lag")
+            if self.min_lag < req_ml or (self.lags and min(self.lags) < req_ml):
+                raise ValueError(
+                    f"Causal lag leakage violation: required min_lag >= {req_ml}, "
+                    f"got min_lag={self.min_lag}, lags={self.lags}."
+                )
+            self.required_min_lag: int | None = req_ml
+        else:
+            self.required_min_lag = None
         self.e03_feature_names = build_e03_lag_rolling_names(
             lags=self.lags,
             rolling_windows=self.rolling_windows,
@@ -3333,25 +4356,50 @@ class Stage4FeatureStore:
         """Trả về danh sách tên đặc trưng tương ứng `spec` và cấu hình `lags`/`rolling_windows`."""
         return spec.feature_names(lags=self.lags, rolling_windows=self.rolling_windows)
 
-    def _ensure_lag_rolling_cache(self) -> dict[str, np.ndarray]:
+    def _ensure_lag_rolling_cache(
+        self, required_min_lag: int | None = None
+    ) -> dict[str, np.ndarray]:
         """Khởi tạo lười các ma trận đặc trưng trễ/trượt nhân quả 2D (`E03`)."""
+        eff_req = (
+            required_min_lag
+            if required_min_lag is not None
+            else (self.required_min_lag if self.required_min_lag is not None else 1)
+        )
+        eff_req = validate_positive_int_config(eff_req, "required_min_lag")
+        if self.min_lag < eff_req or (self.lags and min(self.lags) < eff_req):
+            raise ValueError(
+                f"Causal lag leakage violation: required min_lag >= {eff_req}, "
+                f"got min_lag={self.min_lag}, lags={self.lags}."
+            )
         if self._lag_rolling_cache is None:
             self._lag_rolling_cache = compute_causal_lag_rolling_2d(
                 self.sales_mat,
                 lags=self.lags,
                 min_lag=self.min_lag,
                 rolling_windows=self.rolling_windows,
+                required_min_lag=eff_req,
             )
         return self._lag_rolling_cache
 
-    def _ensure_trend_stockout_cache(self) -> dict[str, np.ndarray]:
+    def _ensure_trend_stockout_cache(
+        self, required_min_lag: int | None = None
+    ) -> dict[str, np.ndarray]:
         """Khởi tạo lười 4 đặc trưng xu hướng & nghi hết hàng nhân quả (`E11`)."""
+        eff_req = required_min_lag if required_min_lag is not None else self.required_min_lag
+        if eff_req is not None:
+            eff_req = validate_positive_int_config(eff_req, "required_min_lag")
+            if self.min_lag < eff_req:
+                raise ValueError(
+                    f"Causal lag leakage violation: required min_lag >= {eff_req}, "
+                    f"got min_lag={self.min_lag}."
+                )
+        lag_cache = self._ensure_lag_rolling_cache(required_min_lag=eff_req)
         if self._trend_stockout_cache is None:
-            lag_cache = self._ensure_lag_rolling_cache()
             self._trend_stockout_cache = compute_causal_trend_stockout_2d(
                 self.sales_mat,
                 lag_cache=lag_cache,
                 min_lag=self.min_lag,
+                required_min_lag=eff_req,
             )
         return self._trend_stockout_cache
 
@@ -3411,6 +4459,7 @@ class Stage4FeatureStore:
         # PT02-L1-03: Kiểm tra trực tiếp từng ngày dự báo với mọi đặc trưng phụ thuộc doanh số:
         # bắt buộc `t - lag <= max(train_idx)` với mọi `t in val_idx`
         # (tức `min_lag >= max(va_idx) - max(tr_idx)`).
+        fold_required_min_lag: int | None = None
         if spec.use_lag_rolling or spec.use_trend_stockout_features:
             max_tr = int(np.max(tr_idx))
             max_va = int(np.max(va_idx))
@@ -3428,6 +4477,7 @@ class Stage4FeatureStore:
                     f"max(val_idx)={max_va} (required min_lag >= {required_min_lag}), "
                     f"but got min_lag={self.min_lag}, lags={self.lags}."
                 )
+            fold_required_min_lag = required_min_lag
         n_s = self.n_series
         n_tr_days = len(tr_idx)
         n_va_days = len(va_idx)
@@ -3520,7 +4570,7 @@ class Stage4FeatureStore:
 
         # 3. Nhóm E03: các đặc trưng trễ & trượt nhân quả (lag >= min_lag).
         if spec.use_lag_rolling:
-            lag_cache = self._ensure_lag_rolling_cache()
+            lag_cache = self._ensure_lag_rolling_cache(required_min_lag=fold_required_min_lag)
             for fname in self.e03_feature_names:
                 X_tr[:, col_ptr], X_va[:, col_ptr] = _extract_2d(lag_cache[fname])
                 col_ptr += 1
@@ -3650,7 +4700,7 @@ class Stage4FeatureStore:
 
         # 6. Nhóm E11: 4 đặc trưng xu hướng & nghi hết hàng nhân quả (`lag >= min_lag`).
         if spec.use_trend_stockout_features:
-            ts_cache = self._ensure_trend_stockout_cache()
+            ts_cache = self._ensure_trend_stockout_cache(required_min_lag=fold_required_min_lag)
             for fname in E11_TREND_STOCKOUT_NAMES:
                 X_tr[:, col_ptr], X_va[:, col_ptr] = _extract_2d(ts_cache[fname])
                 col_ptr += 1
@@ -3689,8 +4739,8 @@ def _save_experiment_artifacts(
     oof_preds: np.ndarray,
     fold_wrmsse: list[float],
     fold_level_wrmsse: dict[int, dict[int, float]],
-    train_time_sec: float,
-    peak_ram_mb: float,
+    train_time_sec: float | None,
+    peak_ram_mb: float | None,
     decision: Literal["keep", "discard", "baseline"],
     notes: str,
     extra_meta: dict[str, Any],
@@ -3706,6 +4756,7 @@ def _save_experiment_artifacts(
     ensemble_selection_version: str | None = None,
     l9_weight_window_version: str | None = None,
     context_fingerprints: dict[str, str] | None = None,
+    save_models: bool | None = None,
 ) -> dict[str, Any]:
     """Lưu mảng OOF `.npy`, metadata `.json`, kiểm tra tuân thủ OOF & Satisficing và ghi CSV."""
     oof_arr = np.asarray(oof_preds, dtype=np.float64)
@@ -3732,7 +4783,7 @@ def _save_experiment_artifacts(
     slug = _exp_id_slug(exp_id)
     oof_path = paths.models_dir / (oof_filename or f"oof_{slug}_{model_name}.npy")
     meta_path = paths.models_dir / (meta_filename or f"{slug}_{model_name}_meta.json")
-    np.save(oof_path, oof_preds.astype(np.float32))
+    _atomic_save_npy(oof_path, oof_preds.astype(np.float32))
     oof_sha256 = compute_file_sha256(oof_path)
 
     if not fold_wrmsse:
@@ -3746,13 +4797,20 @@ def _save_experiment_artifacts(
 
     val_mean = float(np.mean(fold_wrmsse))
     val_std = float(np.std(fold_wrmsse))
-    min_pred = float(np.min(oof_preds))
+    min_pred = float(np.min(oof_arr))
+    all_preds_finite = bool(np.isfinite(oof_arr).all())
+    sat_metrics: dict[str, Any] = {
+        "train_time_sec": (None if train_time_sec is None else float(train_time_sec)),
+        "peak_ram_mb": (None if peak_ram_mb is None else float(peak_ram_mb)),
+        "min_pred": min_pred,
+        "all_preds_finite": all_preds_finite,
+    }
+    if train_time_sec is None or "runtime_status" in extra_meta:
+        sat_metrics["runtime_status"] = extra_meta.get("runtime_status", "unavailable")
+    if peak_ram_mb is None or "ram_status" in extra_meta:
+        sat_metrics["ram_status"] = extra_meta.get("ram_status", "unavailable")
     sat = check_satisficing_metrics(
-        metrics={
-            "train_time_sec": float(train_time_sec),
-            "peak_ram_mb": float(peak_ram_mb),
-            "min_pred": min_pred,
-        },
+        metrics=sat_metrics,
         thresholds=thresholds,
     )
 
@@ -3762,6 +4820,8 @@ def _save_experiment_artifacts(
             STRUCTURAL_ZERO_RULE_VERSION if require_release_zero_compliance else "disabled"
         ),
         "cv_protocol_version": TEMPORAL_CV_PROTOCOL_VERSION,
+        "cache_artifact_contract_version": CACHE_ARTIFACT_CONTRACT_VERSION,
+        "log_to_csv": bool(log_to_csv),
         "stage4_selection_protocol_version": STAGE4_SELECTION_PROTOCOL_VERSION,
         "context_fingerprint_version": CONTEXT_FINGERPRINT_VERSION,
         "oof_sha256": oof_sha256,
@@ -3778,6 +4838,16 @@ def _save_experiment_artifacts(
     raw_oof_val = extra_meta.get("raw_oof_path")
     if isinstance(raw_oof_val, (str, Path)) and Path(raw_oof_val).is_file():
         version_meta["raw_oof_sha256"] = compute_file_sha256(raw_oof_val)
+    study_val = extra_meta.get("optuna_study_path")
+    if isinstance(study_val, (str, Path)) and str(study_val).strip() and Path(study_val).is_file():
+        version_meta["optuna_study_sha256"] = compute_file_sha256(study_val)
+    if save_models is not None:
+        version_meta["save_models"] = bool(save_models)
+    raw_model_files = extra_meta.get("model_files")
+    if isinstance(raw_model_files, (list, tuple)) and len(raw_model_files) > 0:
+        version_meta["model_files_sha256"] = [
+            compute_file_sha256(Path(p)) for p in raw_model_files
+        ]
     if reconciliation_version is not None:
         version_meta["reconciliation_version"] = reconciliation_version
     if ensemble_selection_version is not None:
@@ -3787,6 +4857,19 @@ def _save_experiment_artifacts(
     if oof_audit is not None:
         version_meta["oof_release_zero_audit"] = oof_audit
 
+    default_rb = extra_meta.get("runtime_breakdown")
+    if not isinstance(default_rb, Mapping):
+        default_rb = compute_experiment_runtime_breakdown(
+            exp_id,
+            {
+                **extra_meta,
+                "train_time_sec": (None if train_time_sec is None else float(train_time_sec)),
+            },
+            resource_metrics_origin=str(
+                extra_meta.get("resource_metrics_origin") or "measured_in_run"
+            ),
+        )
+
     result: dict[str, Any] = {
         "exp_id": exp_id,
         "hypothesis": hypothesis,
@@ -3795,11 +4878,27 @@ def _save_experiment_artifacts(
         "val_wrmsse_std": val_std,
         "fold_wrmsse": [float(v) for v in fold_wrmsse],
         "fold_level_wrmsse": fold_level_wrmsse,
-        "train_time_sec": float(train_time_sec),
-        "peak_ram_mb": float(peak_ram_mb),
+        "train_time_sec": (None if train_time_sec is None else float(train_time_sec)),
+        "peak_ram_mb": (None if peak_ram_mb is None else float(peak_ram_mb)),
+        "runtime_status": extra_meta.get(
+            "runtime_status",
+            ("measured" if train_time_sec is not None else "unavailable"),
+        ),
+        "ram_status": extra_meta.get(
+            "ram_status",
+            ("measured" if peak_ram_mb is not None else "unavailable"),
+        ),
+        "ram_unit": extra_meta.get("ram_unit", "MiB"),
+        "ram_measurement_scope": extra_meta.get(
+            "ram_measurement_scope", "shared_process_tree_rss"
+        ),
+        "resource_metrics_origin": extra_meta.get(
+            "resource_metrics_origin", "measured_in_run"
+        ),
+        "runtime_breakdown": dict(default_rb),
         "min_pred": min_pred,
         "oof_mean": float(np.mean(oof_preds)),
-        "all_preds_finite": bool(np.isfinite(oof_preds).all()),
+        "all_preds_finite": all_preds_finite,
         "decision": decision,
         "notes": notes,
         "satisficing": sat,
@@ -3820,8 +4919,8 @@ def _save_experiment_artifacts(
             model_name=model_name,
             val_wrmsse_mean=val_mean,
             val_wrmsse_std=val_std,
-            train_time_sec=float(train_time_sec),
-            peak_ram_mb=float(peak_ram_mb),
+            train_time_sec=(None if train_time_sec is None else float(train_time_sec)),
+            peak_ram_mb=(None if peak_ram_mb is None else float(peak_ram_mb)),
             decision=decision,
             notes=notes,
             reference_exp_id=str(raw_ref_id) if raw_ref_id is not None else None,
@@ -3860,6 +4959,8 @@ def _load_fold_checkpoint(
     val_prices_2d: np.ndarray | None = None,
     require_release_zero_compliance: bool = False,
     expected_context_fingerprint: str | None = None,
+    require_model_file: bool = False,
+    expected_exp_id: str | None = None,
 ) -> tuple[dict[str, Any], np.ndarray] | None:
     """Đọc lại kết quả 1 fold nếu metadata, phiên bản, ngữ cảnh fit & SHA dự báo tương thích."""
     meta_p = ckpt_dir / f"fold_{fold_id}.json"
@@ -3870,6 +4971,17 @@ def _load_fold_checkpoint(
         with meta_p.open("r", encoding="utf-8") as fh:
             meta = json.load(fh)
         if not isinstance(meta, dict):
+            return None
+        if "fold_id" in meta and meta.get("fold_id") is not None:
+            raw_fid = meta.get("fold_id")
+            if isinstance(raw_fid, (bool, np.bool_)) or int(raw_fid) != int(fold_id):
+                return None
+        if (
+            expected_exp_id is not None
+            and "exp_id" in meta
+            and meta.get("exp_id") is not None
+            and str(meta.get("exp_id")) != str(expected_exp_id)
+        ):
             return None
         if meta.get("metric_version") != expected_metric_version:
             return None
@@ -3886,13 +4998,39 @@ def _load_fold_checkpoint(
             if meta.get("context_fingerprint") != expected_context_fingerprint:
                 return None
         stored_pred_sha = meta.get("pred_sha256")
-        if stored_pred_sha is not None:
-            if not _is_valid_sha256_hex(stored_pred_sha):
-                return None
-            if compute_file_sha256(pred_p) != stored_pred_sha:
-                return None
-        elif expected_context_fingerprint is not None:
+        if not _is_valid_sha256_hex(stored_pred_sha):
             return None
+        if compute_file_sha256(pred_p) != stored_pred_sha:
+            return None
+        mf_raw = meta.get("model_file")
+        if mf_raw is not None and not isinstance(mf_raw, str):
+            return None
+        has_mf = isinstance(mf_raw, str) and bool(mf_raw.strip())
+        if require_model_file and not has_mf:
+            return None
+        if not has_mf and meta.get("model_file_sha256") not in (None, ""):
+            return None
+        if has_mf:
+            mf_p = _resolve_artifact_path(mf_raw, ckpt_dir) or _resolve_artifact_path(
+                mf_raw, ckpt_dir.parent.parent
+            )
+            if mf_p is None or not mf_p.is_file() or mf_p.stat().st_size <= 0:
+                return None
+            if not re.search(rf"(?:^|_)fold_{int(fold_id)}(?:_|$)", mf_p.stem):
+                return None
+            if expected_exp_id is not None and str(expected_exp_id).strip():
+                m_exp = re.match(r"^(e\d+(?:-?[a-z]+)?)_", mf_p.stem.lower())
+                if m_exp is not None and _exp_id_slug(m_exp.group(1)) != _exp_id_slug(
+                    expected_exp_id
+                ):
+                    return None
+            stored_mf_sha = meta.get("model_file_sha256")
+            if not _is_valid_sha256_hex(stored_mf_sha):
+                return None
+            if compute_file_sha256(mf_p) != stored_mf_sha:
+                return None
+            meta = dict(meta)
+            meta["model_file"] = str(mf_p)
         pred = np.load(pred_p, allow_pickle=False)
         if (
             not isinstance(pred, np.ndarray)
@@ -3926,6 +5064,7 @@ def _save_fold_checkpoint(
     enforce_release_zero_mask: bool | None = None,
     context_fingerprint: str | None = None,
     val_label_sha256: str | None = None,
+    exp_id: str | None = None,
 ) -> None:
     """Lưu checkpoint nguyên tử cho 1 fold kèm SHA-256 mảng dự báo và fingerprint ngữ cảnh."""
     if "wrmsse" in meta and not is_valid_finite_nonneg_number(meta.get("wrmsse")):
@@ -3936,18 +5075,7 @@ def _save_fold_checkpoint(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     pred_p = ckpt_dir / f"fold_{fold_id}_pred.npy"
     meta_p = ckpt_dir / f"fold_{fold_id}.json"
-    tmp_pred_p = ckpt_dir / f"fold_{fold_id}_pred.tmp.{os.getpid()}.npy"
-    try:
-        with tmp_pred_p.open("wb") as fh:
-            np.save(fh, np.asarray(pred_2d, dtype=np.float32))
-        os.replace(tmp_pred_p, pred_p)
-    except Exception:
-        if tmp_pred_p.exists():
-            try:
-                tmp_pred_p.unlink()
-            except OSError:
-                pass
-        raise
+    _atomic_save_npy(pred_p, np.asarray(pred_2d, dtype=np.float32))
     pred_sha256 = compute_file_sha256(pred_p)
     mask_enforced = (
         bool(enforce_release_zero_mask)
@@ -3956,6 +5084,7 @@ def _save_fold_checkpoint(
     )
     stamped_meta: dict[str, Any] = {
         **meta,
+        "fold_id": int(fold_id),
         "metric_version": WRMSSE_METRIC_VERSION,
         "cv_protocol_version": TEMPORAL_CV_PROTOCOL_VERSION,
         "structural_zero_version": (
@@ -3963,6 +5092,16 @@ def _save_fold_checkpoint(
         ),
         "pred_sha256": pred_sha256,
     }
+    if exp_id is not None and str(exp_id).strip():
+        stamped_meta["exp_id"] = str(exp_id)
+    mf_val = meta.get("model_file")
+    if isinstance(mf_val, (str, Path)) and str(mf_val).strip():
+        mf_p = Path(mf_val)
+        if not mf_p.is_file():
+            raise FileNotFoundError(
+                f"[Fold {fold_id}] Checkpoint model_file does not exist: {mf_p}"
+            )
+        stamped_meta["model_file_sha256"] = compute_file_sha256(mf_p)
     if context_fingerprint is not None:
         stamped_meta["context_fingerprint_version"] = CONTEXT_FINGERPRINT_VERSION
         stamped_meta["context_fingerprint"] = str(context_fingerprint)
@@ -4061,13 +5200,14 @@ def run_lgbm_experiment(
 ) -> dict[str, Any]:
     """Chạy 1 thí nghiệm LightGBM 5-fold CV đầy đủ với kiểm soát RAM và tính tất định."""
     reference_wrmsse = _validate_reference_wrmsse(reference_wrmsse, exp_id, reference_exp_id)
+    cfg = _normalize_stage4_config(cfg)
     seed = int(cfg.get("project", {}).get("seed", DEFAULT_SEED))
     seed_everything(seed)
     weight_window_days = validate_positive_int_config(
         cfg.get("cv", {}).get("weight_window_days", M5_FORECAST_HORIZON),
         "weight_window_days",
     )
-    embargo_days = int(cfg.get("cv", {}).get("embargo_days", 0))
+    embargo_days = _resolve_cv_embargo_days(cfg)
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
 
     params = dict(lgb_params)
@@ -4110,6 +5250,7 @@ def run_lgbm_experiment(
     slug = exp_id.lower()
     ckpt_dir = _fold_checkpoint_dir(paths, exp_id, model_name)
     resumed_any = False
+    missing_resume_runtime = False
     fold_ctx_fps, fold_val_lbl_fps = _compute_runner_fold_fingerprints(
         store=store,
         fold_splits=fold_splits,
@@ -4127,188 +5268,225 @@ def run_lgbm_experiment(
         enforce_release_zero_mask=enforce_release_zero_mask,
     )
 
-    for f_pos, split in enumerate(fold_splits):
-        t_fold = time.perf_counter()
-        fold_id = int(split["fold"])
-        tr_idx = split["train_idx"]
-        va_idx = split["val_idx"]
-        n_va = len(va_idx)
+    try:
+        for f_pos, split in enumerate(fold_splits):
+            t_fold = time.perf_counter()
+            fold_id = int(split["fold"])
+            tr_idx = split["train_idx"]
+            va_idx = split["val_idx"]
+            n_va = len(va_idx)
 
-        loaded = _load_fold_checkpoint(
-            ckpt_dir,
-            fold_id,
-            (n_series, n_va),
-            val_prices_2d=store.price_mat[:, va_idx],
-            require_release_zero_compliance=enforce_release_zero_mask,
-            expected_context_fingerprint=fold_ctx_fps[f_pos],
-        )
-        if loaded is not None:
-            ck_meta, ck_pred = loaded
-            resumed_any = True
-            oof_preds[f_pos] = ck_pred
-            # PT02-L2-04: Luôn chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
-            # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
-            ev_ck = evaluator.evaluate_fold(
+            loaded = _load_fold_checkpoint(
+                ckpt_dir,
+                fold_id,
+                (n_series, n_va),
+                val_prices_2d=store.price_mat[:, va_idx],
+                require_release_zero_compliance=enforce_release_zero_mask,
+                expected_context_fingerprint=fold_ctx_fps[f_pos],
+                require_model_file=bool(save_models),
+                expected_exp_id=exp_id,
+            )
+            if loaded is not None:
+                ck_meta, ck_pred = loaded
+                resumed_any = True
+                oof_preds[f_pos] = ck_pred
+                # PT02-L2-04: Chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
+                # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
+                ev_ck = evaluator.evaluate_fold(
+                    train_sales_2d=store.sales_mat[:, tr_idx],
+                    train_prices_2d=store.price_mat[:, tr_idx],
+                    val_true_2d=store.sales_mat[:, va_idx],
+                    val_pred_2d=ck_pred.astype(np.float64),
+                    weight_window_days=weight_window_days,
+                )
+                fold_wrmsse.append(float(ev_ck["wrmsse"]))
+                fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
+                fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
+                if ck_dt is None:
+                    missing_resume_runtime = True
+                    dt_str = "N/A"
+                else:
+                    fold_times.append(ck_dt)
+                    dt_str = f"{ck_dt:.1f}s"
+                fold_train_rows.append(int(ck_meta["n_train_rows"]))
+                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                if save_models and ck_meta.get("model_file"):
+                    model_files.append(str(ck_meta["model_file"]))
+                print(
+                    f"[{exp_id}] Fold {fold_id} (resumed): WRMSSE={fold_wrmsse[-1]:.4f}, "
+                    f"best_iter={fold_best_iters[-1]}, dt={dt_str}",
+                    flush=True,
+                )
+                continue
+
+            # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
+            in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
+            in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
+            X_in_tr = in_mats["X_tr"]
+            y_in_tr = in_mats["y_tr"]
+            X_in_va = in_mats["X_va"]
+            y_in_va = in_mats["y_va"]
+            in_fnames = in_mats["feature_names"]
+            in_cats = in_mats["categorical_indices"]
+            ram_tracker.sample()
+
+            d_in_tr = lgb.Dataset(
+                X_in_tr,
+                label=y_in_tr,
+                params=params,
+                feature_name=in_fnames,
+                categorical_feature=in_cats,
+                free_raw_data=True,
+            ).construct()
+            del X_in_tr, y_in_tr
+            in_mats["X_tr"] = None
+            in_mats["y_tr"] = None
+            gc.collect()
+            ram_tracker.sample()
+
+            d_in_va = lgb.Dataset(
+                X_in_va,
+                label=y_in_va,
+                reference=d_in_tr,
+                params=params,
+                feature_name=in_fnames,
+                categorical_feature=in_cats,
+                free_raw_data=False,
+            ).construct()
+            ram_tracker.sample()
+
+            es_booster = lgb.train(
+                params=params,
+                train_set=d_in_tr,
+                num_boost_round=int(n_estimators),
+                valid_sets=[d_in_va],
+                valid_names=["inner_val"],
+                callbacks=[lgb.early_stopping(int(early_stopping_rounds), verbose=False)],
+            )
+            best_iter = (
+                int(es_booster.best_iteration)
+                if es_booster.best_iteration > 0
+                else int(n_estimators)
+            )
+            fold_best_iters.append(best_iter)
+            del d_in_tr, d_in_va, X_in_va, y_in_va, es_booster, in_mats
+            gc.collect()
+            ram_tracker.sample()
+
+            # Bước 2: Refit trên toàn bộ outer train với đúng `best_iter` cây (KHÔNG truyền `y_va`).
+            mats = store.build_fold_matrices(tr_idx, va_idx, spec)
+            X_tr = mats["X_tr"]
+            y_tr = mats["y_tr"]
+            X_va = mats["X_va"]
+            fnames = mats["feature_names"]
+            cats = mats["categorical_indices"]
+            fold_train_rows.append(int(mats["n_train_rows"]))
+            ram_tracker.sample()
+
+            dtrain = lgb.Dataset(
+                X_tr,
+                label=y_tr,
+                params=params,
+                feature_name=fnames,
+                categorical_feature=cats,
+                free_raw_data=True,
+            ).construct()
+            del X_tr, y_tr
+            mats["X_tr"] = None
+            mats["y_tr"] = None
+            mats["y_va"] = None
+            gc.collect()
+            ram_tracker.sample()
+
+            booster = lgb.train(
+                params=params,
+                train_set=dtrain,
+                num_boost_round=best_iter,
+            )
+            ram_tracker.sample()
+
+            raw_pred = booster.predict(X_va, num_iteration=best_iter)
+            pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
+            if enforce_release_zero_mask:
+                pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
+            oof_preds[f_pos] = pred_2d.astype(np.float32)
+
+            ev = evaluator.evaluate_fold(
                 train_sales_2d=store.sales_mat[:, tr_idx],
                 train_prices_2d=store.price_mat[:, tr_idx],
                 val_true_2d=store.sales_mat[:, va_idx],
-                val_pred_2d=ck_pred.astype(np.float64),
+                val_pred_2d=pred_2d,
                 weight_window_days=weight_window_days,
             )
-            fold_wrmsse.append(float(ev_ck["wrmsse"]))
-            fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
-            fold_best_iters.append(int(ck_meta["best_iter"]))
-            fold_times.append(float(ck_meta["fold_dt"]))
-            fold_train_rows.append(int(ck_meta["n_train_rows"]))
-            ram_tracker.peak_mb = max(
-                float(ram_tracker.peak_mb), float(ck_meta.get("peak_ram_mb", 0.0))
+            fold_wrmsse.append(float(ev["wrmsse"]))
+            fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
+
+            mf_str = ""
+            if save_models:
+                mf = paths.models_dir / f"{slug}_lgbm_fold_{fold_id}.txt"
+                _atomic_save_model_file(
+                    mf,
+                    lambda tmp_p, _b=booster, _bi=best_iter: _b.save_model(
+                        str(tmp_p), num_iteration=_bi
+                    ),
+                )
+                mf_str = str(mf)
+                model_files.append(mf_str)
+
+            fold_dt = float(time.perf_counter() - t_fold)
+            fold_times.append(fold_dt)
+            obs_ram = ram_tracker._observed_peak_mb
+            _save_fold_checkpoint(
+                ckpt_dir,
+                fold_id,
+                {
+                    "wrmsse": float(ev["wrmsse"]),
+                    "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
+                    "best_iter": best_iter,
+                    "fold_dt": fold_dt,
+                    "n_train_rows": int(fold_train_rows[-1]),
+                    "peak_ram_mb": (float(obs_ram) if obs_ram is not None else None),
+                    "ram_status": ("measured" if obs_ram is not None else "unavailable"),
+                    "model_file": mf_str,
+                },
+                pred_2d,
+                filter_structural_zeros=bool(spec.filter_structural_zeros),
+                enforce_release_zero_mask=enforce_release_zero_mask,
+                context_fingerprint=fold_ctx_fps[f_pos],
+                val_label_sha256=fold_val_lbl_fps[f_pos],
+                exp_id=exp_id,
             )
-            if save_models and ck_meta.get("model_file"):
-                model_files.append(str(ck_meta["model_file"]))
             print(
-                f"[{exp_id}] Fold {fold_id} (resumed): WRMSSE={fold_wrmsse[-1]:.4f}, "
-                f"best_iter={fold_best_iters[-1]}, dt={fold_times[-1]:.1f}s",
+                f"[{exp_id}] Fold {fold_id}: WRMSSE={ev['wrmsse']:.4f}, "
+                f"best_iter={best_iter}, rows={fold_train_rows[-1]:,}, dt={fold_dt:.1f}s",
                 flush=True,
             )
-            continue
+            del dtrain, X_va, booster, mats
+            gc.collect()
+            ram_tracker.sample()
+    finally:
+        ram_tracker.stop()
 
-        # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
-        in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
-        in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
-        X_in_tr = in_mats["X_tr"]
-        y_in_tr = in_mats["y_tr"]
-        X_in_va = in_mats["X_va"]
-        y_in_va = in_mats["y_va"]
-        in_fnames = in_mats["feature_names"]
-        in_cats = in_mats["categorical_indices"]
-        ram_tracker.sample()
-
-        d_in_tr = lgb.Dataset(
-            X_in_tr,
-            label=y_in_tr,
-            params=params,
-            feature_name=in_fnames,
-            categorical_feature=in_cats,
-            free_raw_data=True,
-        ).construct()
-        del X_in_tr, y_in_tr
-        in_mats["X_tr"] = None
-        in_mats["y_tr"] = None
-        gc.collect()
-        ram_tracker.sample()
-
-        d_in_va = lgb.Dataset(
-            X_in_va,
-            label=y_in_va,
-            reference=d_in_tr,
-            params=params,
-            feature_name=in_fnames,
-            categorical_feature=in_cats,
-            free_raw_data=False,
-        ).construct()
-        ram_tracker.sample()
-
-        es_booster = lgb.train(
-            params=params,
-            train_set=d_in_tr,
-            num_boost_round=int(n_estimators),
-            valid_sets=[d_in_va],
-            valid_names=["inner_val"],
-            callbacks=[lgb.early_stopping(int(early_stopping_rounds), verbose=False)],
+    if resumed_any:
+        if missing_resume_runtime:
+            train_time_sec: float | None = None
+            runtime_status = "partial_resumed"
+        else:
+            train_time_sec = float(sum(fold_times))
+            runtime_status = "measured"
+    else:
+        train_time_sec = float(time.perf_counter() - t_start)
+        runtime_status = "measured"
+    peak_ram_mb: float | None = (
+        float(ram_tracker.peak_mb)
+        if (
+            ram_tracker.ram_status == "measured"
+            and ram_tracker.peak_mb is not None
+            and ram_tracker.peak_mb > 0.0
         )
-        best_iter = (
-            int(es_booster.best_iteration) if es_booster.best_iteration > 0 else int(n_estimators)
-        )
-        fold_best_iters.append(best_iter)
-        del d_in_tr, d_in_va, X_in_va, y_in_va, es_booster, in_mats
-        gc.collect()
-        ram_tracker.sample()
-
-        # Bước 2: Refit trên toàn bộ outer train với đúng `best_iter` cây (KHÔNG truyền `y_va`).
-        mats = store.build_fold_matrices(tr_idx, va_idx, spec)
-        X_tr = mats["X_tr"]
-        y_tr = mats["y_tr"]
-        X_va = mats["X_va"]
-        fnames = mats["feature_names"]
-        cats = mats["categorical_indices"]
-        fold_train_rows.append(int(mats["n_train_rows"]))
-        ram_tracker.sample()
-
-        dtrain = lgb.Dataset(
-            X_tr,
-            label=y_tr,
-            params=params,
-            feature_name=fnames,
-            categorical_feature=cats,
-            free_raw_data=True,
-        ).construct()
-        del X_tr, y_tr
-        mats["X_tr"] = None
-        mats["y_tr"] = None
-        mats["y_va"] = None
-        gc.collect()
-        ram_tracker.sample()
-
-        booster = lgb.train(
-            params=params,
-            train_set=dtrain,
-            num_boost_round=best_iter,
-        )
-        ram_tracker.sample()
-
-        raw_pred = booster.predict(X_va, num_iteration=best_iter)
-        pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
-        if enforce_release_zero_mask:
-            pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
-        oof_preds[f_pos] = pred_2d.astype(np.float32)
-
-        ev = evaluator.evaluate_fold(
-            train_sales_2d=store.sales_mat[:, tr_idx],
-            train_prices_2d=store.price_mat[:, tr_idx],
-            val_true_2d=store.sales_mat[:, va_idx],
-            val_pred_2d=pred_2d,
-            weight_window_days=weight_window_days,
-        )
-        fold_wrmsse.append(float(ev["wrmsse"]))
-        fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
-
-        mf_str = ""
-        if save_models:
-            mf = paths.models_dir / f"{slug}_lgbm_fold_{fold_id}.txt"
-            booster.save_model(str(mf), num_iteration=best_iter)
-            mf_str = str(mf)
-            model_files.append(mf_str)
-
-        fold_dt = float(time.perf_counter() - t_fold)
-        fold_times.append(fold_dt)
-        _save_fold_checkpoint(
-            ckpt_dir,
-            fold_id,
-            {
-                "wrmsse": float(ev["wrmsse"]),
-                "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
-                "best_iter": best_iter,
-                "fold_dt": fold_dt,
-                "n_train_rows": int(fold_train_rows[-1]),
-                "peak_ram_mb": float(ram_tracker.peak_mb),
-                "model_file": mf_str,
-            },
-            pred_2d,
-            filter_structural_zeros=bool(spec.filter_structural_zeros),
-            enforce_release_zero_mask=enforce_release_zero_mask,
-            context_fingerprint=fold_ctx_fps[f_pos],
-            val_label_sha256=fold_val_lbl_fps[f_pos],
-        )
-        print(
-            f"[{exp_id}] Fold {fold_id}: WRMSSE={ev['wrmsse']:.4f}, "
-            f"best_iter={best_iter}, rows={fold_train_rows[-1]:,}, dt={fold_dt:.1f}s",
-            flush=True,
-        )
-        del dtrain, X_va, booster, mats
-        gc.collect()
-        ram_tracker.sample()
-
-    train_time_sec = float(sum(fold_times)) if resumed_any else float(time.perf_counter() - t_start)
+        else None
+    )
     val_mean = float(np.mean(fold_wrmsse))
     decision: Literal["keep", "discard"] = "keep" if val_mean < reference_wrmsse else "discard"
     delta = val_mean - reference_wrmsse
@@ -4334,7 +5512,7 @@ def run_lgbm_experiment(
         fold_wrmsse=fold_wrmsse,
         fold_level_wrmsse=fold_level_wrmsse,
         train_time_sec=train_time_sec,
-        peak_ram_mb=float(ram_tracker.peak_mb),
+        peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes="; ".join(note_parts),
         extra_meta={
@@ -4351,6 +5529,11 @@ def run_lgbm_experiment(
             "delta_wrmsse": float(delta),
             "early_stopping_source": "inner_val",
             "model_files": model_files,
+            "runtime_status": runtime_status,
+            "ram_status": ram_tracker.ram_status,
+            "ram_unit": ram_tracker.ram_unit,
+            "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+            "resource_metrics_origin": "measured_in_run",
             "reproducibility": get_reproducibility_metadata(seed),
         },
         paths=paths,
@@ -4360,6 +5543,7 @@ def run_lgbm_experiment(
         fold_splits=fold_splits,
         require_release_zero_compliance=enforce_release_zero_mask,
         context_fingerprints=context_fingerprints,
+        save_models=bool(save_models),
     )
     _cleanup_checkpoint_dir(ckpt_dir)
     return res
@@ -4387,13 +5571,14 @@ def run_catboost_experiment(
     import catboost as cb
 
     reference_wrmsse = _validate_reference_wrmsse(reference_wrmsse, exp_id, reference_exp_id)
+    cfg = _normalize_stage4_config(cfg)
     seed = int(cfg.get("project", {}).get("seed", DEFAULT_SEED))
     seed_everything(seed)
     weight_window_days = validate_positive_int_config(
         cfg.get("cv", {}).get("weight_window_days", M5_FORECAST_HORIZON),
         "weight_window_days",
     )
-    embargo_days = int(cfg.get("cv", {}).get("embargo_days", 0))
+    embargo_days = _resolve_cv_embargo_days(cfg)
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
     cb_cfg = cfg.get("stage4", {}).get("catboost", {})
 
@@ -4434,6 +5619,7 @@ def run_catboost_experiment(
     slug = exp_id.lower()
     ckpt_dir = _fold_checkpoint_dir(paths, exp_id, "catboost")
     resumed_any = False
+    missing_resume_runtime = False
     fold_ctx_fps, fold_val_lbl_fps = _compute_runner_fold_fingerprints(
         store=store,
         fold_splits=fold_splits,
@@ -4456,219 +5642,249 @@ def run_catboost_experiment(
         enforce_release_zero_mask=enforce_release_zero_mask,
     )
 
-    for f_pos, split in enumerate(fold_splits):
-        t_fold = time.perf_counter()
-        fold_id = int(split["fold"])
-        tr_idx = split["train_idx"]
-        va_idx = split["val_idx"]
-        n_va = len(va_idx)
+    try:
+        for f_pos, split in enumerate(fold_splits):
+            t_fold = time.perf_counter()
+            fold_id = int(split["fold"])
+            tr_idx = split["train_idx"]
+            va_idx = split["val_idx"]
+            n_va = len(va_idx)
 
-        loaded = _load_fold_checkpoint(
-            ckpt_dir,
-            fold_id,
-            (n_series, n_va),
-            val_prices_2d=store.price_mat[:, va_idx],
-            require_release_zero_compliance=enforce_release_zero_mask,
-            expected_context_fingerprint=fold_ctx_fps[f_pos],
-        )
-        if loaded is not None:
-            ck_meta, ck_pred = loaded
-            resumed_any = True
-            oof_preds[f_pos] = ck_pred
-            # PT02-L2-04: Luôn chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
-            # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
-            ev_ck = evaluator.evaluate_fold(
-                train_sales_2d=store.sales_mat[:, tr_idx],
-                train_prices_2d=store.price_mat[:, tr_idx],
-                val_true_2d=store.sales_mat[:, va_idx],
-                val_pred_2d=ck_pred.astype(np.float64),
-                weight_window_days=weight_window_days,
+            loaded = _load_fold_checkpoint(
+                ckpt_dir,
+                fold_id,
+                (n_series, n_va),
+                val_prices_2d=store.price_mat[:, va_idx],
+                require_release_zero_compliance=enforce_release_zero_mask,
+                expected_context_fingerprint=fold_ctx_fps[f_pos],
+                require_model_file=bool(save_models),
+                expected_exp_id=exp_id,
             )
-            fold_wrmsse.append(float(ev_ck["wrmsse"]))
-            fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
-            fold_best_iters.append(int(ck_meta["best_iter"]))
-            fold_times.append(float(ck_meta["fold_dt"]))
-            used_task_type = str(ck_meta.get("task_type", used_task_type))
-            ram_tracker.peak_mb = max(
-                float(ram_tracker.peak_mb), float(ck_meta.get("peak_ram_mb", 0.0))
-            )
-            if save_models and ck_meta.get("model_file"):
-                model_files.append(str(ck_meta["model_file"]))
-            print(
-                f"[{exp_id}] Fold {fold_id} ({used_task_type}, resumed): "
-                f"WRMSSE={fold_wrmsse[-1]:.4f}, best_iter={fold_best_iters[-1]}, "
-                f"dt={fold_times[-1]:.1f}s",
-                flush=True,
-            )
-            continue
+            if loaded is not None:
+                ck_meta, ck_pred = loaded
+                resumed_any = True
+                oof_preds[f_pos] = ck_pred
+                # PT02-L2-04: Chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
+                # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
+                ev_ck = evaluator.evaluate_fold(
+                    train_sales_2d=store.sales_mat[:, tr_idx],
+                    train_prices_2d=store.price_mat[:, tr_idx],
+                    val_true_2d=store.sales_mat[:, va_idx],
+                    val_pred_2d=ck_pred.astype(np.float64),
+                    weight_window_days=weight_window_days,
+                )
+                fold_wrmsse.append(float(ev_ck["wrmsse"]))
+                fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
+                fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
+                if ck_dt is None:
+                    missing_resume_runtime = True
+                    dt_str = "N/A"
+                else:
+                    fold_times.append(ck_dt)
+                    dt_str = f"{ck_dt:.1f}s"
+                used_task_type = str(ck_meta.get("task_type", used_task_type))
+                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                if save_models and ck_meta.get("model_file"):
+                    model_files.append(str(ck_meta["model_file"]))
+                print(
+                    f"[{exp_id}] Fold {fold_id} ({used_task_type}, resumed): "
+                    f"WRMSSE={fold_wrmsse[-1]:.4f}, best_iter={fold_best_iters[-1]}, "
+                    f"dt={dt_str}",
+                    flush=True,
+                )
+                continue
 
-        def _fit_cb_es(
-            task_type: str,
-            b_cnt: int,
-            x_train: np.ndarray,
-            y_train: np.ndarray,
-            x_val: np.ndarray,
-            y_val: np.ndarray,
-        ) -> cb.CatBoostRegressor:
-            cb_kwargs: dict[str, Any] = {
-                "iterations": iterations,
-                "learning_rate": learning_rate,
-                "depth": depth,
-                "l2_leaf_reg": l2_leaf_reg,
-                "loss_function": loss_fn,
-                # Dùng chính hàm mất mát Tweedie/Poisson làm eval_metric vì CatBoost đánh giá
-                # RMSE trên không gian log-margin thô (chưa qua exp()), làm dừng sớm ở cây 0.
-                "eval_metric": loss_fn,
-                "border_count": b_cnt,
-                "random_seed": seed,
-                "task_type": task_type,
-                "early_stopping_rounds": early_stopping,
-                "allow_writing_files": False,
-                "verbose": 0,
-            }
-            if task_type == "GPU":
-                cb_kwargs["gpu_ram_part"] = gpu_ram_part
-            else:
-                cb_kwargs["thread_count"] = -1
-            model_obj = cb.CatBoostRegressor(**cb_kwargs)
-            model_obj.fit(x_train, y_train, eval_set=(x_val, y_val), use_best_model=True)
-            return model_obj
+            def _fit_cb_es(
+                task_type: str,
+                b_cnt: int,
+                x_train: np.ndarray,
+                y_train: np.ndarray,
+                x_val: np.ndarray,
+                y_val: np.ndarray,
+            ) -> cb.CatBoostRegressor:
+                cb_kwargs: dict[str, Any] = {
+                    "iterations": iterations,
+                    "learning_rate": learning_rate,
+                    "depth": depth,
+                    "l2_leaf_reg": l2_leaf_reg,
+                    "loss_function": loss_fn,
+                    # Dùng chính hàm mất mát Tweedie/Poisson làm eval_metric vì CatBoost đánh giá
+                    # RMSE trên không gian log-margin thô (chưa qua exp()), làm dừng sớm ở cây 0.
+                    "eval_metric": loss_fn,
+                    "border_count": b_cnt,
+                    "random_seed": seed,
+                    "task_type": task_type,
+                    "early_stopping_rounds": early_stopping,
+                    "allow_writing_files": False,
+                    "verbose": 0,
+                }
+                if task_type == "GPU":
+                    cb_kwargs["gpu_ram_part"] = gpu_ram_part
+                else:
+                    cb_kwargs["thread_count"] = -1
+                model_obj = cb.CatBoostRegressor(**cb_kwargs)
+                model_obj.fit(x_train, y_train, eval_set=(x_val, y_val), use_best_model=True)
+                return model_obj
 
-        def _fit_cb_refit(
-            task_type: str,
-            b_cnt: int,
-            n_iters: int,
-            x_train: np.ndarray,
-            y_train: np.ndarray,
-        ) -> cb.CatBoostRegressor:
-            cb_kwargs: dict[str, Any] = {
-                "iterations": max(1, int(n_iters)),
-                "learning_rate": learning_rate,
-                "depth": depth,
-                "l2_leaf_reg": l2_leaf_reg,
-                "loss_function": loss_fn,
-                "border_count": b_cnt,
-                "random_seed": seed,
-                "task_type": task_type,
-                "allow_writing_files": False,
-                "verbose": 0,
-            }
-            if task_type == "GPU":
-                cb_kwargs["gpu_ram_part"] = gpu_ram_part
-            else:
-                cb_kwargs["thread_count"] = -1
-            model_obj = cb.CatBoostRegressor(**cb_kwargs)
-            model_obj.fit(x_train, y_train)
-            return model_obj
+            def _fit_cb_refit(
+                task_type: str,
+                b_cnt: int,
+                n_iters: int,
+                x_train: np.ndarray,
+                y_train: np.ndarray,
+            ) -> cb.CatBoostRegressor:
+                cb_kwargs: dict[str, Any] = {
+                    "iterations": max(1, int(n_iters)),
+                    "learning_rate": learning_rate,
+                    "depth": depth,
+                    "l2_leaf_reg": l2_leaf_reg,
+                    "loss_function": loss_fn,
+                    "border_count": b_cnt,
+                    "random_seed": seed,
+                    "task_type": task_type,
+                    "allow_writing_files": False,
+                    "verbose": 0,
+                }
+                if task_type == "GPU":
+                    cb_kwargs["gpu_ram_part"] = gpu_ram_part
+                else:
+                    cb_kwargs["thread_count"] = -1
+                model_obj = cb.CatBoostRegressor(**cb_kwargs)
+                model_obj.fit(x_train, y_train)
+                return model_obj
 
-        # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
-        in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
-        in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
-        ram_tracker.sample()
-        try:
-            es_model = _fit_cb_es(
-                used_task_type,
-                border_count,
-                in_mats["X_tr"],
-                in_mats["y_tr"],
-                in_mats["X_va"],
-                in_mats["y_va"],
-            )
-        except Exception:
-            if used_task_type == "GPU":
-                used_task_type = "CPU"
+            # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
+            in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
+            in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
+            ram_tracker.sample()
+            try:
                 es_model = _fit_cb_es(
-                    "CPU",
-                    min(border_count, 128),
+                    used_task_type,
+                    border_count,
                     in_mats["X_tr"],
                     in_mats["y_tr"],
                     in_mats["X_va"],
                     in_mats["y_va"],
                 )
-            else:
-                raise
-        raw_best = es_model.get_best_iteration()
-        best_iter = (
-            max(1, int(raw_best) + 1)
-            if raw_best is not None and raw_best >= 0
-            else max(1, int(es_model.tree_count_))
+            except Exception:
+                if used_task_type == "GPU":
+                    used_task_type = "CPU"
+                    es_model = _fit_cb_es(
+                        "CPU",
+                        min(border_count, 128),
+                        in_mats["X_tr"],
+                        in_mats["y_tr"],
+                        in_mats["X_va"],
+                        in_mats["y_va"],
+                    )
+                else:
+                    raise
+            raw_best = es_model.get_best_iteration()
+            best_iter = (
+                max(1, int(raw_best) + 1)
+                if raw_best is not None and raw_best >= 0
+                else max(1, int(es_model.tree_count_))
+            )
+            fold_best_iters.append(best_iter)
+            del es_model, in_mats
+            gc.collect()
+            ram_tracker.sample()
+
+            # Bước 2: Refit trên toàn bộ outer train với đúng `best_iter` cây (KHÔNG dùng `y_va`).
+            mats = store.build_fold_matrices(tr_idx, va_idx, spec)
+            X_tr = mats["X_tr"]
+            y_tr = mats["y_tr"]
+            X_va = mats["X_va"]
+            mats["y_va"] = None
+            ram_tracker.sample()
+
+            try:
+                model = _fit_cb_refit(used_task_type, border_count, best_iter, X_tr, y_tr)
+            except Exception:
+                if used_task_type == "GPU":
+                    used_task_type = "CPU"
+                    model = _fit_cb_refit("CPU", min(border_count, 128), best_iter, X_tr, y_tr)
+                else:
+                    raise
+            ram_tracker.sample()
+
+            raw_pred = model.predict(X_va)
+            pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
+            if enforce_release_zero_mask:
+                pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
+            oof_preds[f_pos] = pred_2d.astype(np.float32)
+
+            ev = evaluator.evaluate_fold(
+                train_sales_2d=store.sales_mat[:, tr_idx],
+                train_prices_2d=store.price_mat[:, tr_idx],
+                val_true_2d=store.sales_mat[:, va_idx],
+                val_pred_2d=pred_2d,
+                weight_window_days=weight_window_days,
+            )
+            fold_wrmsse.append(float(ev["wrmsse"]))
+            fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
+
+            mf_str = ""
+            if save_models:
+                mf = paths.models_dir / f"{slug}_catboost_fold_{fold_id}.cbm"
+                _atomic_save_model_file(mf, lambda tmp_p, _m=model: _m.save_model(str(tmp_p)))
+                mf_str = str(mf)
+                model_files.append(mf_str)
+
+            fold_dt = float(time.perf_counter() - t_fold)
+            fold_times.append(fold_dt)
+            obs_ram = ram_tracker._observed_peak_mb
+            _save_fold_checkpoint(
+                ckpt_dir,
+                fold_id,
+                {
+                    "wrmsse": float(ev["wrmsse"]),
+                    "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
+                    "best_iter": best_iter,
+                    "fold_dt": fold_dt,
+                    "task_type": used_task_type,
+                    "peak_ram_mb": (float(obs_ram) if obs_ram is not None else None),
+                    "ram_status": ("measured" if obs_ram is not None else "unavailable"),
+                    "model_file": mf_str,
+                },
+                pred_2d,
+                filter_structural_zeros=bool(spec.filter_structural_zeros),
+                enforce_release_zero_mask=enforce_release_zero_mask,
+                context_fingerprint=fold_ctx_fps[f_pos],
+                val_label_sha256=fold_val_lbl_fps[f_pos],
+                exp_id=exp_id,
+            )
+            print(
+                f"[{exp_id}] Fold {fold_id} ({used_task_type}): WRMSSE={ev['wrmsse']:.4f}, "
+                f"best_iter={best_iter}, dt={fold_dt:.1f}s",
+                flush=True,
+            )
+            del X_tr, y_tr, X_va, model, mats
+            gc.collect()
+            ram_tracker.sample()
+    finally:
+        ram_tracker.stop()
+
+    if resumed_any:
+        if missing_resume_runtime:
+            train_time_sec: float | None = None
+            runtime_status = "partial_resumed"
+        else:
+            train_time_sec = float(sum(fold_times))
+            runtime_status = "measured"
+    else:
+        train_time_sec = float(time.perf_counter() - t_start)
+        runtime_status = "measured"
+    peak_ram_mb: float | None = (
+        float(ram_tracker.peak_mb)
+        if (
+            ram_tracker.ram_status == "measured"
+            and ram_tracker.peak_mb is not None
+            and ram_tracker.peak_mb > 0.0
         )
-        fold_best_iters.append(best_iter)
-        del es_model, in_mats
-        gc.collect()
-        ram_tracker.sample()
-
-        # Bước 2: Refit trên toàn bộ outer train với đúng `best_iter` cây (KHÔNG dùng `y_va`).
-        mats = store.build_fold_matrices(tr_idx, va_idx, spec)
-        X_tr = mats["X_tr"]
-        y_tr = mats["y_tr"]
-        X_va = mats["X_va"]
-        mats["y_va"] = None
-        ram_tracker.sample()
-
-        try:
-            model = _fit_cb_refit(used_task_type, border_count, best_iter, X_tr, y_tr)
-        except Exception:
-            if used_task_type == "GPU":
-                used_task_type = "CPU"
-                model = _fit_cb_refit("CPU", min(border_count, 128), best_iter, X_tr, y_tr)
-            else:
-                raise
-        ram_tracker.sample()
-
-        raw_pred = model.predict(X_va)
-        pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
-        if enforce_release_zero_mask:
-            pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
-        oof_preds[f_pos] = pred_2d.astype(np.float32)
-
-        ev = evaluator.evaluate_fold(
-            train_sales_2d=store.sales_mat[:, tr_idx],
-            train_prices_2d=store.price_mat[:, tr_idx],
-            val_true_2d=store.sales_mat[:, va_idx],
-            val_pred_2d=pred_2d,
-            weight_window_days=weight_window_days,
-        )
-        fold_wrmsse.append(float(ev["wrmsse"]))
-        fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
-
-        mf_str = ""
-        if save_models:
-            mf = paths.models_dir / f"{slug}_catboost_fold_{fold_id}.cbm"
-            model.save_model(str(mf))
-            mf_str = str(mf)
-            model_files.append(mf_str)
-
-        fold_dt = float(time.perf_counter() - t_fold)
-        fold_times.append(fold_dt)
-        _save_fold_checkpoint(
-            ckpt_dir,
-            fold_id,
-            {
-                "wrmsse": float(ev["wrmsse"]),
-                "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
-                "best_iter": best_iter,
-                "fold_dt": fold_dt,
-                "task_type": used_task_type,
-                "peak_ram_mb": float(ram_tracker.peak_mb),
-                "model_file": mf_str,
-            },
-            pred_2d,
-            filter_structural_zeros=bool(spec.filter_structural_zeros),
-            enforce_release_zero_mask=enforce_release_zero_mask,
-            context_fingerprint=fold_ctx_fps[f_pos],
-            val_label_sha256=fold_val_lbl_fps[f_pos],
-        )
-        print(
-            f"[{exp_id}] Fold {fold_id} ({used_task_type}): WRMSSE={ev['wrmsse']:.4f}, "
-            f"best_iter={best_iter}, dt={fold_dt:.1f}s",
-            flush=True,
-        )
-        del X_tr, y_tr, X_va, model, mats
-        gc.collect()
-        ram_tracker.sample()
-
-    train_time_sec = float(sum(fold_times)) if resumed_any else float(time.perf_counter() - t_start)
+        else None
+    )
     val_mean = float(np.mean(fold_wrmsse))
     decision: Literal["keep", "discard"] = "keep" if val_mean < reference_wrmsse else "discard"
     delta = val_mean - reference_wrmsse
@@ -4688,7 +5904,7 @@ def run_catboost_experiment(
         fold_wrmsse=fold_wrmsse,
         fold_level_wrmsse=fold_level_wrmsse,
         train_time_sec=train_time_sec,
-        peak_ram_mb=float(ram_tracker.peak_mb),
+        peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
         extra_meta={
@@ -4710,6 +5926,11 @@ def run_catboost_experiment(
             "delta_wrmsse": float(delta),
             "early_stopping_source": "inner_val",
             "model_files": model_files,
+            "runtime_status": runtime_status,
+            "ram_status": ram_tracker.ram_status,
+            "ram_unit": ram_tracker.ram_unit,
+            "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+            "resource_metrics_origin": "measured_in_run",
             "reproducibility": get_reproducibility_metadata(seed),
         },
         paths=paths,
@@ -4719,9 +5940,438 @@ def run_catboost_experiment(
         fold_splits=fold_splits,
         require_release_zero_compliance=enforce_release_zero_mask,
         context_fingerprints=context_fingerprints,
+        save_models=bool(save_models),
     )
     _cleanup_checkpoint_dir(ckpt_dir)
     return res
+
+
+DIR_DIAGNOSTICS_VERSION: str = "dir_price_cut_20pct_v1"
+DIR_ALL5_PRICE_COLS: tuple[str, ...] = (
+    "sell_price",
+    "price_rel_to_hist",
+    "price_momentum_7d",
+    "price_rel_to_max",
+    "price_rel_to_dept",
+)
+
+
+def _format_dir_note_prefix(dir_diagnostics: Mapping[str, Any] | None) -> str:
+    """Định dạng chuỗi tóm tắt chẩn đoán DIR ngắn gọn cho cột `notes`."""
+    if not isinstance(dir_diagnostics, Mapping):
+        return ""
+    p_rate = dir_diagnostics.get("dir_all5_pass_rate")
+    r5 = dir_diagnostics.get("dir_all5_total_ratio")
+    r3 = dir_diagnostics.get("dir_sel3_total_ratio")
+    if p_rate is None and isinstance(dir_diagnostics.get("dir_all5"), Mapping):
+        p_rate = dir_diagnostics["dir_all5"].get("pass_rate")
+    if r5 is None and isinstance(dir_diagnostics.get("dir_all5"), Mapping):
+        r5 = dir_diagnostics["dir_all5"].get("total_ratio")
+    if r3 is None and isinstance(dir_diagnostics.get("dir_sel3"), Mapping):
+        r3 = dir_diagnostics["dir_sel3"].get("total_ratio")
+    if p_rate is None:
+        return ""
+    r5_s = f"{float(r5):.4f}" if r5 is not None and math.isfinite(float(r5)) else "N/A"
+    r3_s = f"{float(r3):.4f}" if r3 is not None and math.isfinite(float(r3)) else "N/A"
+    return f"DIR_pass={float(p_rate) * 100.0:.2f}%, ratio_5col={r5_s}, ratio_3col={r3_s}, "
+
+
+def compute_e11_dir_diagnostics(
+    *,
+    exp_id: str,
+    meta: Mapping[str, Any],
+    store: Stage4FeatureStore,
+    spec: Stage4FeatureSpec,
+    fold_splits: Sequence[Mapping[str, Any]],
+    oof_arr: np.ndarray,
+    price_mat: np.ndarray,
+    folds: Sequence[int] | None = None,
+    sampling_mode: str = "full_eligible",
+    sample_size: int | None = None,
+    seed: int = DEFAULT_SEED,
+    price_cut_factor: float = 0.8,
+    oof_parity_tol: float = 1e-4,
+    tie_tol: float = 0.0,
+    selective_monotone_cols: Sequence[str] | None = None,
+    device: str | None = None,
+    enforce_release_zero_mask: bool = True,
+    models_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Tính chẩn đoán phản ứng đầu vào khi giảm giá (-20%) hậu kiểm cho E08 / E11 / E11-DIR.
+
+    Chú ý ngữ nghĩa (C11): Đây là chẩn đoán phản ứng đầu vào mức đặc trưng
+    (`feature_level_price_cut_input_reaction_fixed_denominators`), giữ cố định mẫu số
+    lịch sử/ngành hàng và đánh giá riêng trên các dòng đang mở bán (`sell_price > 0`).
+    Tuyệt đối không diễn giải như độ co giãn giá nhân quả hay mô phỏng kinh doanh toàn ngành.
+    """
+    import xgboost as xgb
+
+    if not fold_splits:
+        raise ValueError("fold_splits must be non-empty for compute_e11_dir_diagnostics.")
+    factor = float(price_cut_factor)
+    if not math.isfinite(factor) or factor <= 0.0:
+        raise ValueError(f"price_cut_factor must be finite and > 0, got {price_cut_factor!r}")
+    parity_tol = float(oof_parity_tol)
+    if not math.isfinite(parity_tol) or parity_tol < 0.0:
+        raise ValueError(f"oof_parity_tol must be finite and >= 0, got {oof_parity_tol!r}")
+    tie_tol_f = float(tie_tol)
+    if not math.isfinite(tie_tol_f) or tie_tol_f < 0.0:
+        raise ValueError(f"tie_tol must be finite and >= 0, got {tie_tol!r}")
+
+    oof_f32 = np.asarray(oof_arr, dtype=np.float32)
+    if oof_f32.ndim != 3 or oof_f32.shape[0] != len(fold_splits):
+        raise ValueError(
+            f"[{exp_id}] oof_arr shape {oof_f32.shape} incompatible with "
+            f"len(fold_splits)={len(fold_splits)}"
+        )
+
+    avail_fold_ids = [int(sp["fold"]) for sp in fold_splits]
+    fold_pos_by_id = {int(sp["fold"]): idx for idx, sp in enumerate(fold_splits)}
+    if folds is None:
+        target_folds = [4] if 4 in fold_pos_by_id else [avail_fold_ids[-1]]
+    else:
+        target_folds = [int(f) for f in folds]
+        if not target_folds:
+            raise ValueError("folds must be non-empty when explicitly specified.")
+        for fid in target_folds:
+            if fid not in fold_pos_by_id:
+                raise ValueError(
+                    f"[{exp_id}] Requested fold_id={fid} not in fold_splits={avail_fold_ids}"
+                )
+
+    raw_model_files = meta.get("model_files")
+    if not isinstance(raw_model_files, Sequence) or isinstance(raw_model_files, (str, bytes)):
+        raise ValueError(
+            f"[{exp_id}] model_files missing in metadata; cannot run post-hoc DIR diagnostics."
+        )
+    if len(raw_model_files) != len(fold_splits):
+        raise ValueError(
+            f"[{exp_id}] model_files count ({len(raw_model_files)}) != "
+            f"len(fold_splits) ({len(fold_splits)})."
+        )
+
+    fallback_models_dir: Path | None = Path(models_dir) if models_dir is not None else None
+    if fallback_models_dir is None and meta.get("meta_path"):
+        fallback_models_dir = Path(str(meta["meta_path"])).parent
+    if fallback_models_dir is None:
+        fallback_models_dir = M5Paths.from_root().models_dir
+
+    sel_cols = tuple(
+        str(c)
+        for c in (
+            selective_monotone_cols
+            if selective_monotone_cols is not None
+            else SELECTIVE_MONO_COLS
+        )
+    )
+    all5_cols = tuple(DIR_ALL5_PRICE_COLS)
+
+    raw_xgb_params = meta.get("xgboost_params")
+    xgb_params = raw_xgb_params if isinstance(raw_xgb_params, Mapping) else {}
+    eff_device = str(device) if device is not None else str(xgb_params.get("device", "cpu"))
+    fold_best_iters = meta.get("fold_best_iterations")
+    stored_mf_shas = meta.get("model_files_sha256")
+
+    feature_names = store.feature_names_for_spec(spec)
+    feature_names_sha256 = hash_canonical_json(feature_names)
+    col_index_by_name = {name: idx for idx, name in enumerate(feature_names)}
+    for req_col in (*all5_cols, *sel_cols):
+        if req_col not in col_index_by_name:
+            raise ValueError(
+                f"[{exp_id}] Required price column {req_col!r} missing from feature_names for spec."
+            )
+
+    sell_price_idx = col_index_by_name["sell_price"]
+    n_series = store.n_series
+
+    eval_shas: list[str] = []
+    max_parity_diff = 0.0
+    total_eligible_rows = 0
+    total_evaluated_rows = 0
+    orig_parts_all5: list[np.ndarray] = []
+    pert_parts_all5: list[np.ndarray] = []
+    orig_parts_sel3: list[np.ndarray] = []
+    pert_parts_sel3: list[np.ndarray] = []
+
+    def _apply_perturbation_and_predict(
+        bst_obj: Any,
+        X_sub: np.ndarray,
+        cols_to_perturb: Sequence[str],
+        va_prices_sub: np.ndarray,
+        iter_limit: int | None,
+    ) -> np.ndarray:
+        X_pert = np.array(X_sub, dtype=np.float32, copy=True)
+        for cname in cols_to_perturb:
+            c_idx = col_index_by_name[cname]
+            if cname == "sell_price":
+                X_pert[:, c_idx] = (factor * X_pert[:, c_idx].astype(np.float64)).astype(np.float32)
+            else:
+                X_pert[:, c_idx] = (
+                    factor * (1.0 + X_pert[:, c_idx].astype(np.float64)) - 1.0
+                ).astype(np.float32)
+        d_pert = xgb.DMatrix(X_pert)
+        if iter_limit is not None and 0 < iter_limit <= bst_obj.num_boosted_rounds():
+            raw_pert = bst_obj.predict(d_pert, iteration_range=(0, iter_limit))
+        else:
+            raw_pert = bst_obj.predict(d_pert)
+        pred_pert = np.clip(np.asarray(raw_pert, dtype=np.float64), 0.0, None)
+        if enforce_release_zero_mask:
+            pert_prices = (
+                X_pert[:, sell_price_idx].astype(np.float64)
+                if "sell_price" in cols_to_perturb
+                else np.asarray(va_prices_sub, dtype=np.float64)
+            )
+            unrel = (~np.isfinite(pert_prices)) | (pert_prices <= 0.0)
+            pred_pert = np.where(unrel, 0.0, pred_pert)
+        return pred_pert.astype(np.float32)
+
+    effective_sampling_mode = str(sampling_mode)
+    for fid in target_folds:
+        f_pos = fold_pos_by_id[fid]
+        sp = fold_splits[f_pos]
+        tr_idx = sp["train_idx"]
+        va_idx = sp["val_idx"]
+        n_va = len(va_idx)
+
+        mf_raw = raw_model_files[f_pos]
+        mf_resolved = _resolve_artifact_path(mf_raw, fallback_models_dir)
+        if mf_resolved is None or not mf_resolved.is_file():
+            raise FileNotFoundError(
+                f"[{exp_id}] Model file for fold {fid} not found: {mf_raw!r} "
+                f"(searched under {fallback_models_dir})."
+            )
+        mf_sha = compute_file_sha256(mf_resolved)
+        if isinstance(stored_mf_shas, Sequence) and f_pos < len(stored_mf_shas):
+            exp_sha = stored_mf_shas[f_pos]
+            if exp_sha and str(exp_sha) != mf_sha:
+                raise ValueError(
+                    f"[{exp_id}] Model file SHA-256 mismatch on fold {fid}: "
+                    f"expected {exp_sha}, got {mf_sha}"
+                )
+        eval_shas.append(mf_sha)
+
+        mats = store.build_fold_matrices(tr_idx, va_idx, spec)
+        X_va = mats["X_va"]
+        mats["X_tr"] = None
+        mats["y_tr"] = None
+        mats["y_va"] = None
+
+        bst = xgb.Booster()
+        bst.load_model(str(mf_resolved))
+        try:
+            bst.set_param({"device": eff_device})
+        except Exception:
+            if eff_device != "cpu":
+                eff_device = "cpu"
+                bst.set_param({"device": "cpu"})
+            else:
+                raise
+
+        iter_limit: int | None = None
+        if isinstance(fold_best_iters, Sequence) and f_pos < len(fold_best_iters):
+            bi_raw = fold_best_iters[f_pos]
+            if bi_raw is not None and not isinstance(bi_raw, (bool, np.bool_)):
+                iter_limit = int(bi_raw)
+
+        d_orig = xgb.DMatrix(X_va)
+        if iter_limit is not None and 0 < iter_limit <= bst.num_boosted_rounds():
+            raw_orig = bst.predict(d_orig, iteration_range=(0, iter_limit))
+        else:
+            raw_orig = bst.predict(d_orig)
+
+        va_prices_2d = np.asarray(price_mat[:, va_idx], dtype=np.float64)
+        pred_orig_2d = np.clip(np.asarray(raw_orig, dtype=np.float64), 0.0, None).reshape(
+            n_va, n_series
+        ).T
+        if enforce_release_zero_mask:
+            pred_orig_2d = apply_causal_release_zero_mask(pred_orig_2d, va_prices_2d)
+        pred_orig_2d_f32 = pred_orig_2d.astype(np.float32)
+
+        saved_fold_oof = oof_f32[f_pos]
+        if saved_fold_oof.shape != pred_orig_2d_f32.shape:
+            raise ValueError(
+                f"[{exp_id}] Saved OOF fold {fid} shape "
+                f"{saved_fold_oof.shape} != {pred_orig_2d_f32.shape}"
+            )
+        fold_parity_diff = float(np.max(np.abs(pred_orig_2d_f32 - saved_fold_oof)))
+        if not math.isfinite(fold_parity_diff) or fold_parity_diff > parity_tol:
+            raise ValueError(
+                f"[{exp_id}] DIR OOF parity check failed on fold {fid}: "
+                f"max_abs_diff={fold_parity_diff:.6g} > tol={parity_tol:.6g}"
+            )
+        max_parity_diff = max(max_parity_diff, fold_parity_diff)
+
+        # Thứ tự dòng day_outer_series_inner: (n_va, n_series) -> reshape(-1)
+        pred_orig_flat = pred_orig_2d_f32.T.reshape(-1)
+        sell_price_flat = X_va[:, sell_price_idx].astype(np.float64)
+        eligible_idx = np.flatnonzero(np.isfinite(sell_price_flat) & (sell_price_flat > 0.0))
+        n_eligible = int(len(eligible_idx))
+        total_eligible_rows += n_eligible
+
+        if (
+            sampling_mode == "full_eligible"
+            or sample_size is None
+            or int(sample_size) >= n_eligible
+        ):
+            eval_idx = eligible_idx
+            effective_sampling_mode = (
+                "full_eligible" if sampling_mode == "full_eligible" else str(sampling_mode)
+            )
+        elif sampling_mode == "strided":
+            req_n = validate_positive_int_config(sample_size, "sample_size")
+            step = max(1, n_eligible // req_n)
+            eval_idx = eligible_idx[::step][:req_n]
+            effective_sampling_mode = "strided"
+        elif sampling_mode == "pcg64_choice":
+            req_n = validate_positive_int_config(sample_size, "sample_size")
+            rng = np.random.Generator(np.random.PCG64(int(seed) + int(fid)))
+            eval_idx = np.sort(rng.choice(eligible_idx, size=min(req_n, n_eligible), replace=False))
+            effective_sampling_mode = "pcg64_choice"
+        else:
+            raise ValueError(
+                f"Unsupported sampling_mode={sampling_mode!r}; "
+                "expected 'full_eligible', 'strided', or 'pcg64_choice'."
+            )
+
+        total_evaluated_rows += int(len(eval_idx))
+        if len(eval_idx) == 0:
+            continue
+
+        X_sub = X_va[eval_idx]
+        va_prices_sub = va_prices_2d.T.reshape(-1)[eval_idx]
+        orig_sub = pred_orig_flat[eval_idx]
+        pert_all5_sub = _apply_perturbation_and_predict(
+            bst, X_sub, all5_cols, va_prices_sub, iter_limit
+        )
+        pert_sel3_sub = _apply_perturbation_and_predict(
+            bst, X_sub, sel_cols, va_prices_sub, iter_limit
+        )
+
+        orig_parts_all5.append(orig_sub)
+        pert_parts_all5.append(pert_all5_sub)
+        orig_parts_sel3.append(orig_sub)
+        pert_parts_sel3.append(pert_sel3_sub)
+
+    def _summarize_variant(
+        orig_parts: list[np.ndarray],
+        pert_parts: list[np.ndarray],
+        cols: Sequence[str],
+    ) -> dict[str, Any]:
+        if not orig_parts:
+            return {
+                "columns": list(cols),
+                "status": CheckStatus.NO_SAMPLES.value,
+                "n_eligible_rows": int(total_eligible_rows),
+                "n_evaluated_rows": 0,
+                "pass_rate": None,
+                "strict_increase_rate": None,
+                "tie_count": 0,
+                "zero_pred_count": 0,
+                "median_ratio": None,
+                "total_ratio": None,
+            }
+        orig_v = np.concatenate(orig_parts).astype(np.float64)
+        pert_v = np.concatenate(pert_parts).astype(np.float64)
+        n_eval = int(len(orig_v))
+        if n_eval == 0:
+            return {
+                "columns": list(cols),
+                "status": CheckStatus.NO_SAMPLES.value,
+                "n_eligible_rows": int(total_eligible_rows),
+                "n_evaluated_rows": 0,
+                "pass_rate": None,
+                "strict_increase_rate": None,
+                "tie_count": 0,
+                "zero_pred_count": 0,
+                "median_ratio": None,
+                "total_ratio": None,
+            }
+        pass_rate = float(np.mean(pert_v >= (orig_v - tie_tol_f)))
+        strict_increase_rate = float(np.mean(pert_v > (orig_v + tie_tol_f)))
+        tie_count = int(np.sum(np.abs(pert_v - orig_v) <= tie_tol_f))
+        zero_pred_count = int(np.sum(orig_v == 0.0))
+        pos_mask = orig_v > 0.0
+        median_ratio: float | None = None
+        if np.any(pos_mask):
+            m_val = float(np.median(pert_v[pos_mask] / orig_v[pos_mask]))
+            if math.isfinite(m_val):
+                median_ratio = m_val
+        sum_orig = float(np.sum(orig_v))
+        sum_pert = float(np.sum(pert_v))
+        if sum_orig > 0.0 and math.isfinite(sum_pert / sum_orig):
+            total_ratio: float | None = float(sum_pert / sum_orig)
+            status = "ok"
+        else:
+            total_ratio = None
+            status = "zero_denominator"
+        return {
+            "columns": list(cols),
+            "status": status,
+            "n_eligible_rows": int(total_eligible_rows),
+            "n_evaluated_rows": n_eval,
+            "pass_rate": pass_rate,
+            "strict_increase_rate": strict_increase_rate,
+            "tie_count": tie_count,
+            "zero_pred_count": zero_pred_count,
+            "median_ratio": median_ratio,
+            "total_ratio": total_ratio,
+        }
+
+    dir_all5 = _summarize_variant(orig_parts_all5, pert_parts_all5, all5_cols)
+    dir_sel3 = _summarize_variant(orig_parts_sel3, pert_parts_sel3, sel_cols)
+
+    has_monotone = xgb_params.get("monotone_constraints") is not None
+    primary = dir_sel3 if has_monotone else dir_all5
+
+    return {
+        "dir_diagnostics_version": DIR_DIAGNOSTICS_VERSION,
+        "diagnostic_semantics": "feature_level_price_cut_input_reaction_fixed_denominators",
+        "exp_id": str(exp_id),
+        "model_name": str(meta.get("model_name", "")),
+        "cv_protocol_version": str(meta.get("cv_protocol_version", TEMPORAL_CV_PROTOCOL_VERSION)),
+        "fit_context_sha256": meta.get("fit_context_sha256"),
+        "oof_sha256": meta.get("oof_sha256"),
+        "folds_evaluated": [int(f) for f in target_folds],
+        "model_files_sha256_evaluated": eval_shas,
+        "feature_names_sha256": feature_names_sha256,
+        "selective_monotone_cols": list(sel_cols),
+        "row_order_convention": "day_outer_series_inner",
+        "row_filter": "on_sale_finite_sell_price_gt_0",
+        "sampling": {
+            "mode": effective_sampling_mode,
+            "sample_size": (int(sample_size) if sample_size is not None else None),
+            "seed": int(seed),
+            "n_eligible_rows": int(total_eligible_rows),
+            "n_evaluated_rows": int(total_evaluated_rows),
+        },
+        "perturbation": {
+            "price_cut_factor": float(factor),
+            "sell_price_transform": "factor * p",
+            "relative_price_transform": "factor * (1 + r) - 1",
+            "denominators_held_fixed": True,
+            "dir_all5_cols": list(all5_cols),
+            "dir_sel3_cols": list(sel_cols),
+        },
+        "prediction_contract": {
+            "dtype": "float32",
+            "device": eff_device,
+            "oof_parity_tol": float(parity_tol),
+            "oof_parity_max_abs_diff": float(max_parity_diff),
+            "oof_parity_passed": True,
+            "tie_tol": float(tie_tol_f),
+        },
+        "dir_all5": dir_all5,
+        "dir_sel3": dir_sel3,
+        "dir_all5_pass_rate": dir_all5["pass_rate"],
+        "dir_all5_total_ratio": dir_all5["total_ratio"],
+        "dir_all5_median_ratio": dir_all5["median_ratio"],
+        "dir_sel3_pass_rate": dir_sel3["pass_rate"],
+        "dir_sel3_total_ratio": dir_sel3["total_ratio"],
+        "dir_sel3_median_ratio": dir_sel3["median_ratio"],
+        "pass_rate": primary["pass_rate"],
+        "total_ratio": primary["total_ratio"],
+        "median_ratio": primary["median_ratio"],
+    }
 
 
 def run_xgboost_experiment(
@@ -4741,12 +6391,16 @@ def run_xgboost_experiment(
     model_name: str = "xgboost",
     baseline_oof: np.ndarray | None = None,
     dir_diagnostics: dict[str, Any] | None = None,
+    compute_dir_diagnostics: bool | None = None,
     reference_exp_id: str | None = None,
     enforce_release_zero_mask: bool = True,
     context_fingerprints: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Chạy XGBoost (`E08`, `E11`, `E11-DIR` — `QuantileDMatrix`, CUDA + CPU dự phòng)."""
     import xgboost as xgb
+
+    if compute_dir_diagnostics is True and not save_models:
+        raise ValueError("compute_dir_diagnostics=True requires save_models=True.")
 
     reference_wrmsse = _validate_reference_wrmsse(reference_wrmsse, exp_id, reference_exp_id)
 
@@ -4771,13 +6425,14 @@ def run_xgboost_experiment(
         def reset(self) -> None:
             self._pos = 0
 
+    cfg = _normalize_stage4_config(cfg)
     seed = int(cfg.get("project", {}).get("seed", DEFAULT_SEED))
     seed_everything(seed)
     weight_window_days = validate_positive_int_config(
         cfg.get("cv", {}).get("weight_window_days", M5_FORECAST_HORIZON),
         "weight_window_days",
     )
-    embargo_days = int(cfg.get("cv", {}).get("embargo_days", 0))
+    embargo_days = _resolve_cv_embargo_days(cfg)
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
     xgb_cfg = cfg.get("stage4", {}).get("xgboost", {})
 
@@ -4829,6 +6484,7 @@ def run_xgboost_experiment(
     slug = _exp_id_slug(exp_id)
     ckpt_dir = _fold_checkpoint_dir(paths, exp_id, model_name)
     resumed_any = False
+    missing_resume_runtime = False
     fold_ctx_fps, fold_val_lbl_fps = _compute_runner_fold_fingerprints(
         store=store,
         fold_splits=fold_splits,
@@ -4846,83 +6502,79 @@ def run_xgboost_experiment(
         enforce_release_zero_mask=enforce_release_zero_mask,
     )
 
-    for f_pos, split in enumerate(fold_splits):
-        t_fold = time.perf_counter()
-        fold_id = int(split["fold"])
-        tr_idx = split["train_idx"]
-        va_idx = split["val_idx"]
-        n_va = len(va_idx)
+    try:
+        for f_pos, split in enumerate(fold_splits):
+            t_fold = time.perf_counter()
+            fold_id = int(split["fold"])
+            tr_idx = split["train_idx"]
+            va_idx = split["val_idx"]
+            n_va = len(va_idx)
 
-        loaded = _load_fold_checkpoint(
-            ckpt_dir,
-            fold_id,
-            (n_series, n_va),
-            val_prices_2d=store.price_mat[:, va_idx],
-            require_release_zero_compliance=enforce_release_zero_mask,
-            expected_context_fingerprint=fold_ctx_fps[f_pos],
-        )
-        if loaded is not None:
-            ck_meta, ck_pred = loaded
-            resumed_any = True
-            oof_preds[f_pos] = ck_pred
-            # PT02-L2-04: Luôn chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
-            # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
-            ev_ck = evaluator.evaluate_fold(
-                train_sales_2d=store.sales_mat[:, tr_idx],
-                train_prices_2d=store.price_mat[:, tr_idx],
-                val_true_2d=store.sales_mat[:, va_idx],
-                val_pred_2d=ck_pred.astype(np.float64),
-                weight_window_days=weight_window_days,
+            loaded = _load_fold_checkpoint(
+                ckpt_dir,
+                fold_id,
+                (n_series, n_va),
+                val_prices_2d=store.price_mat[:, va_idx],
+                require_release_zero_compliance=enforce_release_zero_mask,
+                expected_context_fingerprint=fold_ctx_fps[f_pos],
+                require_model_file=bool(save_models),
+                expected_exp_id=exp_id,
             )
-            fold_wrmsse.append(float(ev_ck["wrmsse"]))
-            fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
-            fold_best_iters.append(int(ck_meta["best_iter"]))
-            fold_times.append(float(ck_meta["fold_dt"]))
-            params["device"] = str(ck_meta.get("device", params["device"]))
-            ram_tracker.peak_mb = max(
-                float(ram_tracker.peak_mb), float(ck_meta.get("peak_ram_mb", 0.0))
-            )
-            if save_models and ck_meta.get("model_file"):
-                model_files.append(str(ck_meta["model_file"]))
-            print(
-                f"[{exp_id}] Fold {fold_id} ({params['device']}, resumed): "
-                f"WRMSSE={fold_wrmsse[-1]:.4f}, best_iter={fold_best_iters[-1]}, "
-                f"dt={fold_times[-1]:.1f}s",
-                flush=True,
-            )
-            continue
+            if loaded is not None:
+                ck_meta, ck_pred = loaded
+                resumed_any = True
+                oof_preds[f_pos] = ck_pred
+                # PT02-L2-04: Chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
+                # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
+                ev_ck = evaluator.evaluate_fold(
+                    train_sales_2d=store.sales_mat[:, tr_idx],
+                    train_prices_2d=store.price_mat[:, tr_idx],
+                    val_true_2d=store.sales_mat[:, va_idx],
+                    val_pred_2d=ck_pred.astype(np.float64),
+                    weight_window_days=weight_window_days,
+                )
+                fold_wrmsse.append(float(ev_ck["wrmsse"]))
+                fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
+                fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
+                if ck_dt is None:
+                    missing_resume_runtime = True
+                    dt_str = "N/A"
+                else:
+                    fold_times.append(ck_dt)
+                    dt_str = f"{ck_dt:.1f}s"
+                params["device"] = str(ck_meta.get("device", params["device"]))
+                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                if save_models and ck_meta.get("model_file"):
+                    model_files.append(str(ck_meta["model_file"]))
+                print(
+                    f"[{exp_id}] Fold {fold_id} ({params['device']}, resumed): "
+                    f"WRMSSE={fold_wrmsse[-1]:.4f}, best_iter={fold_best_iters[-1]}, "
+                    f"dt={dt_str}",
+                    flush=True,
+                )
+                continue
 
-        # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
-        in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
-        in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
-        X_in_tr = in_mats["X_tr"]
-        y_in_tr = in_mats["y_tr"]
-        X_in_va = in_mats["X_va"]
-        y_in_va = in_mats["y_va"]
-        ram_tracker.sample()
+            # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
+            in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
+            in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
+            X_in_tr = in_mats["X_tr"]
+            y_in_tr = in_mats["y_tr"]
+            X_in_va = in_mats["X_va"]
+            y_in_va = in_mats["y_va"]
+            ram_tracker.sample()
 
-        d_in_tr = xgb.QuantileDMatrix(
-            _ChunkArrayIter(X_in_tr, y_in_tr, chunk_rows), max_bin=max_bin
-        )
-        del X_in_tr, y_in_tr
-        in_mats["X_tr"] = None
-        in_mats["y_tr"] = None
-        gc.collect()
-        ram_tracker.sample()
-
-        d_in_va = xgb.QuantileDMatrix(X_in_va, label=y_in_va, ref=d_in_tr, max_bin=max_bin)
-        try:
-            es_bst = xgb.train(
-                params=params,
-                dtrain=d_in_tr,
-                num_boost_round=n_estimators,
-                evals=[(d_in_va, "inner_val")],
-                early_stopping_rounds=early_stopping,
-                verbose_eval=False,
+            d_in_tr = xgb.QuantileDMatrix(
+                _ChunkArrayIter(X_in_tr, y_in_tr, chunk_rows), max_bin=max_bin
             )
-        except Exception:
-            if params["device"] == "cuda":
-                params["device"] = "cpu"
+            del X_in_tr, y_in_tr
+            in_mats["X_tr"] = None
+            in_mats["y_tr"] = None
+            gc.collect()
+            ram_tracker.sample()
+
+            d_in_va = xgb.QuantileDMatrix(X_in_va, label=y_in_va, ref=d_in_tr, max_bin=max_bin)
+            try:
                 es_bst = xgb.train(
                     params=params,
                     dtrain=d_in_tr,
@@ -4931,120 +6583,156 @@ def run_xgboost_experiment(
                     early_stopping_rounds=early_stopping,
                     verbose_eval=False,
                 )
-            else:
-                raise
-        best_iter = max(1, int(getattr(es_bst, "best_iteration", n_estimators - 1)) + 1)
-        fold_best_iters.append(best_iter)
-        del d_in_tr, d_in_va, X_in_va, y_in_va, es_bst, in_mats
-        gc.collect()
-        ram_tracker.sample()
+            except Exception:
+                if params["device"] == "cuda":
+                    params["device"] = "cpu"
+                    es_bst = xgb.train(
+                        params=params,
+                        dtrain=d_in_tr,
+                        num_boost_round=n_estimators,
+                        evals=[(d_in_va, "inner_val")],
+                        early_stopping_rounds=early_stopping,
+                        verbose_eval=False,
+                    )
+                else:
+                    raise
+            best_iter = max(1, int(getattr(es_bst, "best_iteration", n_estimators - 1)) + 1)
+            fold_best_iters.append(best_iter)
+            del d_in_tr, d_in_va, X_in_va, y_in_va, es_bst, in_mats
+            gc.collect()
+            ram_tracker.sample()
 
-        # Bước 2: Refit trên toàn bộ outer train với đúng `best_iter` cây (KHÔNG truyền `y_va`).
-        mats = store.build_fold_matrices(tr_idx, va_idx, spec)
-        X_tr = mats["X_tr"]
-        y_tr = mats["y_tr"]
-        X_va = mats["X_va"]
-        mats["y_va"] = None
-        ram_tracker.sample()
+            # Bước 2: Refit trên toàn bộ outer train với đúng `best_iter` cây (KHÔNG truyền `y_va`).
+            mats = store.build_fold_matrices(tr_idx, va_idx, spec)
+            X_tr = mats["X_tr"]
+            y_tr = mats["y_tr"]
+            X_va = mats["X_va"]
+            mats["y_va"] = None
+            ram_tracker.sample()
 
-        dtrain = xgb.QuantileDMatrix(_ChunkArrayIter(X_tr, y_tr, chunk_rows), max_bin=max_bin)
-        del X_tr, y_tr
-        mats["X_tr"] = None
-        mats["y_tr"] = None
-        gc.collect()
-        ram_tracker.sample()
+            dtrain = xgb.QuantileDMatrix(_ChunkArrayIter(X_tr, y_tr, chunk_rows), max_bin=max_bin)
+            del X_tr, y_tr
+            mats["X_tr"] = None
+            mats["y_tr"] = None
+            gc.collect()
+            ram_tracker.sample()
 
-        try:
-            bst = xgb.train(
-                params=params,
-                dtrain=dtrain,
-                num_boost_round=best_iter,
-                verbose_eval=False,
-            )
-        except Exception:
-            if params["device"] == "cuda":
-                params["device"] = "cpu"
+            try:
                 bst = xgb.train(
                     params=params,
                     dtrain=dtrain,
                     num_boost_round=best_iter,
                     verbose_eval=False,
                 )
-            else:
-                raise
-        ram_tracker.sample()
+            except Exception:
+                if params["device"] == "cuda":
+                    params["device"] = "cpu"
+                    bst = xgb.train(
+                        params=params,
+                        dtrain=dtrain,
+                        num_boost_round=best_iter,
+                        verbose_eval=False,
+                    )
+                else:
+                    raise
+            ram_tracker.sample()
 
-        dval = xgb.DMatrix(X_va)
-        raw_pred = bst.predict(dval, iteration_range=(0, best_iter))
-        pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
-        if enforce_release_zero_mask:
-            pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
-        oof_preds[f_pos] = pred_2d.astype(np.float32)
+            dval = xgb.DMatrix(X_va)
+            raw_pred = bst.predict(dval, iteration_range=(0, best_iter))
+            pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
+            if enforce_release_zero_mask:
+                pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
+            oof_preds[f_pos] = pred_2d.astype(np.float32)
 
-        ev = evaluator.evaluate_fold(
-            train_sales_2d=store.sales_mat[:, tr_idx],
-            train_prices_2d=store.price_mat[:, tr_idx],
-            val_true_2d=store.sales_mat[:, va_idx],
-            val_pred_2d=pred_2d,
-            weight_window_days=weight_window_days,
+            ev = evaluator.evaluate_fold(
+                train_sales_2d=store.sales_mat[:, tr_idx],
+                train_prices_2d=store.price_mat[:, tr_idx],
+                val_true_2d=store.sales_mat[:, va_idx],
+                val_pred_2d=pred_2d,
+                weight_window_days=weight_window_days,
+            )
+            fold_wrmsse.append(float(ev["wrmsse"]))
+            fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
+
+            mf_str = ""
+            if save_models:
+                mf = paths.models_dir / f"{slug}_xgboost_fold_{fold_id}.ubj"
+                # Cắt đúng `best_iter` cây trước khi lưu để chặn Training-Serving Skew ở GĐ 5–6.
+                trimmed_bst = bst[:best_iter]
+                trimmed_bst.set_attr(best_iteration=str(best_iter - 1))
+                _atomic_save_model_file(
+                    mf, lambda tmp_p, _tb=trimmed_bst: _tb.save_model(str(tmp_p))
+                )
+                mf_str = str(mf)
+                model_files.append(mf_str)
+
+            fold_dt = float(time.perf_counter() - t_fold)
+            fold_times.append(fold_dt)
+            obs_ram = ram_tracker._observed_peak_mb
+            _save_fold_checkpoint(
+                ckpt_dir,
+                fold_id,
+                {
+                    "wrmsse": float(ev["wrmsse"]),
+                    "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
+                    "best_iter": best_iter,
+                    "fold_dt": fold_dt,
+                    "device": params["device"],
+                    "peak_ram_mb": (float(obs_ram) if obs_ram is not None else None),
+                    "ram_status": ("measured" if obs_ram is not None else "unavailable"),
+                    "model_file": mf_str,
+                },
+                pred_2d,
+                filter_structural_zeros=bool(spec.filter_structural_zeros),
+                enforce_release_zero_mask=enforce_release_zero_mask,
+                context_fingerprint=fold_ctx_fps[f_pos],
+                val_label_sha256=fold_val_lbl_fps[f_pos],
+                exp_id=exp_id,
+            )
+            print(
+                f"[{exp_id}] Fold {fold_id} ({params['device']}): WRMSSE={ev['wrmsse']:.4f}, "
+                f"best_iter={best_iter}, dt={fold_dt:.1f}s",
+                flush=True,
+            )
+            del dtrain, dval, X_va, bst, mats
+            gc.collect()
+            ram_tracker.sample()
+
+        cold_start_diag: dict[str, Any] | None = None
+        if baseline_oof is not None and store.day_wm_yr_wk is not None:
+            cold_start_diag = evaluate_cold_start_bound(
+                oof_preds=oof_preds,
+                baseline_oof=baseline_oof,
+                sales_mat=store.sales_mat,
+                price_mat=store.price_mat,
+                day_wm_yr_wk=store.day_wm_yr_wk,
+                fold_splits=fold_splits,
+            )
+    finally:
+        ram_tracker.stop()
+
+    if resumed_any:
+        if missing_resume_runtime:
+            train_time_sec: float | None = None
+            runtime_status = "partial_resumed"
+        else:
+            train_time_sec = float(sum(fold_times))
+            runtime_status = "measured"
+    else:
+        train_time_sec = float(time.perf_counter() - t_start)
+        runtime_status = "measured"
+    peak_ram_mb: float | None = (
+        float(ram_tracker.peak_mb)
+        if (
+            ram_tracker.ram_status == "measured"
+            and ram_tracker.peak_mb is not None
+            and ram_tracker.peak_mb > 0.0
         )
-        fold_wrmsse.append(float(ev["wrmsse"]))
-        fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
-
-        mf_str = ""
-        if save_models:
-            mf = paths.models_dir / f"{slug}_xgboost_fold_{fold_id}.ubj"
-            # Cắt đúng `best_iter` cây trước khi lưu để chặn Training-Serving Skew ở GĐ 5–6.
-            trimmed_bst = bst[:best_iter]
-            trimmed_bst.set_attr(best_iteration=str(best_iter - 1))
-            trimmed_bst.save_model(str(mf))
-            mf_str = str(mf)
-            model_files.append(mf_str)
-
-        fold_dt = float(time.perf_counter() - t_fold)
-        fold_times.append(fold_dt)
-        _save_fold_checkpoint(
-            ckpt_dir,
-            fold_id,
-            {
-                "wrmsse": float(ev["wrmsse"]),
-                "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
-                "best_iter": best_iter,
-                "fold_dt": fold_dt,
-                "device": params["device"],
-                "peak_ram_mb": float(ram_tracker.peak_mb),
-                "model_file": mf_str,
-            },
-            pred_2d,
-            filter_structural_zeros=bool(spec.filter_structural_zeros),
-            enforce_release_zero_mask=enforce_release_zero_mask,
-            context_fingerprint=fold_ctx_fps[f_pos],
-            val_label_sha256=fold_val_lbl_fps[f_pos],
-        )
-        print(
-            f"[{exp_id}] Fold {fold_id} ({params['device']}): WRMSSE={ev['wrmsse']:.4f}, "
-            f"best_iter={best_iter}, dt={fold_dt:.1f}s",
-            flush=True,
-        )
-        del dtrain, dval, X_va, bst, mats
-        gc.collect()
-        ram_tracker.sample()
-
-    train_time_sec = float(sum(fold_times)) if resumed_any else float(time.perf_counter() - t_start)
+        else None
+    )
     val_mean = float(np.mean(fold_wrmsse))
     decision: Literal["keep", "discard"] = "keep" if val_mean < reference_wrmsse else "discard"
     delta = val_mean - reference_wrmsse
-
-    cold_start_diag: dict[str, Any] | None = None
-    if baseline_oof is not None and store.day_wm_yr_wk is not None:
-        cold_start_diag = evaluate_cold_start_bound(
-            oof_preds=oof_preds,
-            baseline_oof=baseline_oof,
-            sales_mat=store.sales_mat,
-            price_mat=store.price_mat,
-            day_wm_yr_wk=store.day_wm_yr_wk,
-            fold_splits=fold_splits,
-        )
 
     spec_fnames = store.feature_names_for_spec(spec)
     cs_note = ""
@@ -5058,16 +6746,7 @@ def run_xgboost_experiment(
 
     tweedie_p_str = params.get("tweedie_variance_power", "N/A")
     if params.get("monotone_constraints") is not None:
-        dir_note = ""
-        if dir_diagnostics is not None:
-            p_rate = dir_diagnostics.get("dir_all5_pass_rate")
-            r5 = dir_diagnostics.get("dir_all5_total_ratio")
-            r3 = dir_diagnostics.get("dir_sel3_total_ratio")
-            if p_rate is not None and r5 is not None and r3 is not None:
-                dir_note = (
-                    f"DIR_pass={float(p_rate) * 100.0:.2f}%, "
-                    f"ratio_5col={float(r5):.4f}, ratio_3col={float(r3):.4f}, "
-                )
+        dir_note = _format_dir_note_prefix(dir_diagnostics)
         notes = (
             f"XGBoost {params['device']} monotone (-1 on 3 rel price cols, "
             f"best_iters={fold_best_iters}, n_feats={len(spec_fnames)}, "
@@ -5103,6 +6782,11 @@ def run_xgboost_experiment(
         "delta_wrmsse": float(delta),
         "early_stopping_source": "inner_val",
         "model_files": model_files,
+        "runtime_status": runtime_status,
+        "ram_status": ram_tracker.ram_status,
+        "ram_unit": ram_tracker.ram_unit,
+        "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
         "reproducibility": get_reproducibility_metadata(seed),
     }
     if dir_diagnostics is not None:
@@ -5118,7 +6802,7 @@ def run_xgboost_experiment(
         fold_wrmsse=fold_wrmsse,
         fold_level_wrmsse=fold_level_wrmsse,
         train_time_sec=train_time_sec,
-        peak_ram_mb=float(ram_tracker.peak_mb),
+        peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
         extra_meta=extra_meta,
@@ -5129,7 +6813,55 @@ def run_xgboost_experiment(
         fold_splits=fold_splits,
         require_release_zero_compliance=enforce_release_zero_mask,
         context_fingerprints=context_fingerprints,
+        save_models=bool(save_models),
     )
+    should_compute_dir = (
+        dir_diagnostics is None
+        and bool(save_models)
+        and (
+            compute_dir_diagnostics is True
+            or (compute_dir_diagnostics is None and exp_id == "E11-DIR")
+        )
+    )
+    if should_compute_dir:
+        dir_cfg = dict(cfg.get("stage4", {}).get("dir_diagnostics", {}))
+        sel_cols_cfg = cfg.get("stage4", {}).get("e11_e13", {}).get(
+            "selective_monotone_cols", SELECTIVE_MONO_COLS
+        )
+        computed_dir = compute_e11_dir_diagnostics(
+            exp_id=exp_id,
+            meta=res,
+            store=store,
+            spec=spec,
+            fold_splits=fold_splits,
+            oof_arr=oof_preds,
+            price_mat=store.price_mat,
+            folds=dir_cfg.get("folds"),
+            sampling_mode=str(dir_cfg.get("sampling_mode", "full_eligible")),
+            sample_size=dir_cfg.get("sample_size"),
+            seed=seed,
+            price_cut_factor=float(dir_cfg.get("price_cut_factor", 0.8)),
+            oof_parity_tol=float(dir_cfg.get("oof_parity_tol", 1e-4)),
+            tie_tol=float(dir_cfg.get("tie_tol", 0.0)),
+            selective_monotone_cols=tuple(str(c) for c in sel_cols_cfg),
+            device=params["device"],
+            enforce_release_zero_mask=enforce_release_zero_mask,
+            models_dir=paths.models_dir,
+        )
+        res["dir_diagnostics"] = computed_dir
+        res["notes"] = _rebuild_rescored_notes(exp_id, res)
+        _atomic_write_json(
+            Path(res["meta_path"]),
+            _prepare_portable_meta_payload(res, paths.root),
+        )
+        if log_to_csv:
+            record = _build_experiment_record_from_meta(exp_id, res)
+            log_experiment(
+                record,
+                paths.reports_dir / "experiments.csv",
+                use_mlflow=False,
+                replace_existing=True,
+            )
     _cleanup_checkpoint_dir(ckpt_dir)
     return res
 
@@ -5160,8 +6892,10 @@ def run_optuna_lgbm_experiment(
     đúng một lần.
     """
     import optuna
+    from sqlalchemy.pool import NullPool
 
     reference_wrmsse = _validate_reference_wrmsse(reference_wrmsse, exp_id, reference_exp_id)
+    cfg = _normalize_stage4_config(cfg)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     seed = int(cfg.get("project", {}).get("seed", DEFAULT_SEED))
     seed_everything(seed)
@@ -5169,10 +6903,11 @@ def run_optuna_lgbm_experiment(
         cfg.get("cv", {}).get("weight_window_days", M5_FORECAST_HORIZON),
         "weight_window_days",
     )
-    embargo_days = int(cfg.get("cv", {}).get("embargo_days", 0))
+    embargo_days = _resolve_cv_embargo_days(cfg)
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
 
     opt_cfg = cfg.get("stage4", {}).get("optuna", {})
+    ss_lo, ss_hi, sf_choices = _validate_optuna_bagging_space(opt_cfg, base_lgb_params)
     n_trials = int(opt_cfg.get("n_trials", 10))
     search_n_est = int(opt_cfg.get("search_n_estimators", 120))
     search_es = int(opt_cfg.get("search_early_stopping_rounds", 30))
@@ -5188,10 +6923,8 @@ def run_optuna_lgbm_experiment(
     nl_lo, nl_hi = _bounds("num_leaves", (31, 127))
     mcs_lo, mcs_hi = _bounds("min_child_samples", (40, 250))
     cs_lo, cs_hi = _bounds("colsample_bytree", (0.6, 0.95))
-    ss_lo, ss_hi = _bounds("subsample", (0.65, 0.95))
     ra_lo, ra_hi = _bounds("reg_alpha", (1e-3, 10.0))
     rl_lo, rl_hi = _bounds("reg_lambda", (1e-3, 20.0))
-    sf_choices = [int(v) for v in space.get("subsample_freq", [0, 1])]
 
     n_folds = len(fold_splits)
     n_series = store.n_series
@@ -5250,472 +6983,587 @@ def run_optuna_lgbm_experiment(
     model_files: list[str] = []
     total_search_time_sec = 0.0
     resumed_any = False
+    missing_resume_runtime = False
 
-    for f_pos, split in enumerate(fold_splits):
-        t_fold = time.perf_counter()
-        fold_id = int(split["fold"])
-        tr_idx = split["train_idx"]
-        va_idx = split["val_idx"]
-        n_va = len(va_idx)
-        fold_ctx_fp = fold_ctx_fps[f_pos]
+    try:
+        for f_pos, split in enumerate(fold_splits):
+            t_fold = time.perf_counter()
+            fold_id = int(split["fold"])
+            tr_idx = split["train_idx"]
+            va_idx = split["val_idx"]
+            n_va = len(va_idx)
+            fold_ctx_fp = fold_ctx_fps[f_pos]
 
-        loaded = (
-            None
-            if force_fresh_study
-            else _load_fold_checkpoint(
-                ckpt_dir,
-                fold_id,
-                (n_series, n_va),
-                val_prices_2d=store.price_mat[:, va_idx],
-                require_release_zero_compliance=enforce_release_zero_mask,
-                expected_context_fingerprint=fold_ctx_fp,
+            loaded = (
+                None
+                if force_fresh_study
+                else _load_fold_checkpoint(
+                    ckpt_dir,
+                    fold_id,
+                    (n_series, n_va),
+                    val_prices_2d=store.price_mat[:, va_idx],
+                    require_release_zero_compliance=enforce_release_zero_mask,
+                    expected_context_fingerprint=fold_ctx_fp,
+                    require_model_file=bool(save_models),
+                    expected_exp_id=exp_id,
+                )
             )
-        )
-        if loaded is not None and isinstance(loaded[0].get("best_params"), dict):
-            ck_meta, ck_pred = loaded
-            resumed_any = True
-            oof_preds[f_pos] = ck_pred
-            # PT02-L2-04: Luôn chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
-            # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
-            ev_ck = evaluator.evaluate_fold(
+            if loaded is not None and isinstance(loaded[0].get("best_params"), dict):
+                ck_meta, ck_pred = loaded
+                resumed_any = True
+                oof_preds[f_pos] = ck_pred
+                # PT02-L2-04: Chấm lại WRMSSE từ dự báo checkpoint đã xác minh SHA-256 & ngữ cảnh
+                # thay vì tin mù điểm lưu trong JSON checkpoint (chống giả mạo điểm âm/sai).
+                ev_ck = evaluator.evaluate_fold(
+                    train_sales_2d=store.sales_mat[:, tr_idx],
+                    train_prices_2d=store.price_mat[:, tr_idx],
+                    val_true_2d=store.sales_mat[:, va_idx],
+                    val_pred_2d=ck_pred.astype(np.float64),
+                    weight_window_days=weight_window_days,
+                )
+                fold_wrmsse.append(float(ev_ck["wrmsse"]))
+                fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
+                fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
+                if ck_dt is None:
+                    missing_resume_runtime = True
+                else:
+                    fold_times.append(ck_dt)
+                fold_train_rows.append(int(ck_meta["n_train_rows"]))
+                fold_best_params.append(dict(ck_meta["best_params"]))
+                fold_studies_summary.append(dict(ck_meta.get("study_summary", {"fold": fold_id})))
+                total_search_time_sec += float(ck_meta.get("search_time_sec", 0.0))
+                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                if save_models and ck_meta.get("model_file"):
+                    model_files.append(str(ck_meta["model_file"]))
+                continue
+
+        # Bước 1: Tách `(inner_train, inner_val)` hoàn toàn nằm trong `tr_idx` của riêng fold này.
+            in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
+            n_in_va = len(in_va_idx)
+            in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
+            X_in_tr = in_mats["X_tr"]
+            y_in_tr = in_mats["y_tr"]
+            X_in_va = in_mats["X_va"]
+            y_in_va = in_mats["y_va"]
+            in_fnames = in_mats["feature_names"]
+            in_cats = in_mats["categorical_indices"]
+            ram_tracker.sample()
+
+            ctx_tag = fold_ctx_fp[:16]
+            db_path = ckpt_root / f"{slug}_optuna_fold_{fold_id}_{ctx_tag}.db"
+            study_name = f"{slug}_fold_{fold_id}_{ctx_tag}_study"
+            fold_seed = seed + fold_id
+            try:
+                from sqlalchemy.exc import SQLAlchemyError as _SQLAlchemyError
+            except ImportError:
+                _SQLAlchemyError = sqlite3.DatabaseError
+
+            if force_fresh_study:
+                _unlink_optuna_db_and_sidecars(
+                    db_path,
+                    fold_id=fold_id,
+                    study_name=study_name,
+                )
+            else:
+                _inspect_optuna_sqlite_db(
+                    db_path,
+                    fold_id=fold_id,
+                    study_name=study_name,
+                )
+
+            storage_url = f"sqlite:///{db_path.resolve().as_posix()}"
+            sampler = optuna.samplers.TPESampler(seed=fold_seed)
+            storage: Any = None
+            study: Any = None
+            try:
+                storage = optuna.storages.RDBStorage(
+                    storage_url,
+                    engine_kwargs={"poolclass": NullPool, "connect_args": {"timeout": 5.0}},
+                )
+                study = optuna.create_study(
+                    study_name=study_name,
+                    storage=storage,
+                    direction="minimize",
+                    sampler=sampler,
+                    pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=0),
+                    load_if_exists=not force_fresh_study,
+                )
+                trials_snapshot = list(study.trials)
+                attrs_snapshot = dict(study.user_attrs)
+            except (KeyboardInterrupt, SystemExit, InterruptedError):
+                _dispose_optuna_study_storage(study, storage=storage)
+                raise
+            except (sqlite3.DatabaseError, _SQLAlchemyError, OSError, RuntimeError) as exc:
+                _dispose_optuna_study_storage(study, storage=storage)
+                if isinstance(exc, RuntimeError) and "[E09][fold=" in str(exc):
+                    raise
+                sidecars = [p for p in _optuna_db_sidecar_paths(db_path) if p.exists()]
+                msg_lower = str(exc).lower()
+                if isinstance(exc, RuntimeError) and (
+                    "compatible with the table schema" in msg_lower
+                    or "optuna storage upgrade" in msg_lower
+                    or "alembic" in msg_lower
+                ):
+                    cat = "Optuna storage schema/version incompatibility"
+                else:
+                    cat = "Optuna SQLite storage open/read failure"
+                raise RuntimeError(
+                    _format_optuna_db_error(
+                        fold_id=fold_id,
+                        study_name=study_name,
+                        category=cat,
+                        db_path=db_path,
+                        sidecars=sidecars,
+                        root_cause=f"{type(exc).__name__}: {exc}",
+                    )
+                ) from exc
+            except BaseException:
+                _dispose_optuna_study_storage(study, storage=storage)
+                raise
+
+            done_states = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
+            incomplete_states = (optuna.trial.TrialState.RUNNING, optuna.trial.TrialState.FAIL)
+            need_recreate = False
+            if len(trials_snapshot) > 0:
+                has_incomplete = any(t.state in incomplete_states for t in trials_snapshot)
+                if (
+                    has_incomplete
+                    or attrs_snapshot.get("metric_version") != WRMSSE_METRIC_VERSION
+                    or attrs_snapshot.get("structural_zero_version") != expected_sz_version
+                    or attrs_snapshot.get("cv_protocol_version") != TEMPORAL_CV_PROTOCOL_VERSION
+                    or attrs_snapshot.get("context_fingerprint_version")
+                    != CONTEXT_FINGERPRINT_VERSION
+                    or attrs_snapshot.get("context_fingerprint") != fold_ctx_fp
+                ):
+                    need_recreate = True
+                else:
+                    done_list = [t for t in trials_snapshot if t.state in done_states]
+                    done_now = len(done_list)
+                    if 0 < done_now < n_trials:
+                        # PT02-L2-06: Xác minh trạng thái RNG khớp chính xác trial cuối và
+                        # toàn bộ lịch sử trial đã hoàn tất; nếu lệch (ngắt trước callback
+                        # lưu RNG hoặc study dở) thì tạo lại study từ đầu theo đúng `fold_seed`.
+                        saved_rng = attrs_snapshot.get("tpe_sampler_state")
+                        last_done_num = max(int(t.number) for t in done_list)
+                        hist_sha = compute_optuna_trial_history_sha256(trials_snapshot)
+                        if not restore_tpe_sampler_state(
+                            sampler,
+                            saved_rng,
+                            expected_last_trial_number=last_done_num,
+                            expected_completed_trial_count=done_now,
+                            expected_trial_history_sha256=hist_sha,
+                        ):
+                            need_recreate = True
+            if need_recreate:
+                try:
+                    optuna.delete_study(study_name=study_name, storage=storage)
+                    sampler = optuna.samplers.TPESampler(seed=fold_seed)
+                    study = optuna.create_study(
+                        study_name=study_name,
+                        storage=storage,
+                        direction="minimize",
+                        sampler=sampler,
+                        pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=0),
+                        load_if_exists=False,
+                    )
+                except (KeyboardInterrupt, SystemExit, InterruptedError):
+                    _dispose_optuna_study_storage(study, storage=storage)
+                    raise
+                except (sqlite3.DatabaseError, _SQLAlchemyError, OSError, RuntimeError) as exc:
+                    _dispose_optuna_study_storage(study, storage=storage)
+                    sidecars = [p for p in _optuna_db_sidecar_paths(db_path) if p.exists()]
+                    raise RuntimeError(
+                        _format_optuna_db_error(
+                            fold_id=fold_id,
+                            study_name=study_name,
+                            category="Optuna study recreate failure",
+                            db_path=db_path,
+                            sidecars=sidecars,
+                            root_cause=f"{type(exc).__name__}: {exc}",
+                        )
+                    ) from exc
+                except BaseException:
+                    _dispose_optuna_study_storage(study, storage=storage)
+                    raise
+            def _objective(
+                trial: optuna.Trial,
+                _x_tr: np.ndarray = X_in_tr,
+                _y_tr: np.ndarray = y_in_tr,
+                _x_va: np.ndarray = X_in_va,
+                _y_va: np.ndarray = y_in_va,
+            ) -> float:
+                t_trial = time.perf_counter()
+                trial_params = dict(base_lgb_params)
+                trial_params.pop("bagging_fraction", None)
+                trial_params.pop("bagging_freq", None)
+                trial_params.update(
+                    {
+                        "learning_rate": trial.suggest_float(
+                            "learning_rate", lr_lo, lr_hi, log=True
+                        ),
+                        "num_leaves": trial.suggest_int("num_leaves", int(nl_lo), int(nl_hi)),
+                        "min_child_samples": trial.suggest_int(
+                            "min_child_samples", int(mcs_lo), int(mcs_hi)
+                        ),
+                        "colsample_bytree": trial.suggest_float("colsample_bytree", cs_lo, cs_hi),
+                        "subsample": trial.suggest_float("subsample", ss_lo, ss_hi),
+                        "subsample_freq": trial.suggest_categorical("subsample_freq", sf_choices),
+                        "reg_alpha": trial.suggest_float("reg_alpha", ra_lo, ra_hi, log=True),
+                        "reg_lambda": trial.suggest_float("reg_lambda", rl_lo, rl_hi, log=True),
+                        "metric": trial_params.get("metric", "rmse"),
+                        "random_state": seed,
+                        "data_random_seed": seed,
+                        "feature_fraction_seed": seed,
+                        "bagging_seed": seed,
+                        "deterministic": True,
+                        "force_col_wise": True,
+                        "verbose": -1,
+                    }
+                )
+                tr_sub, tr_sf = _resolve_lgb_bagging_params(trial_params)
+                trial_params["subsample"] = tr_sub
+                trial_params["subsample_freq"] = tr_sf
+                if trial_params.get("objective") != "tweedie":
+                    trial_params.pop("tweedie_variance_power", None)
+
+                d_tr = lgb.Dataset(
+                    _x_tr,
+                    label=_y_tr,
+                    params=trial_params,
+                    feature_name=in_fnames,
+                    categorical_feature=in_cats,
+                    free_raw_data=False,
+                ).construct()
+                d_iv = lgb.Dataset(
+                    _x_va,
+                    label=_y_va,
+                    reference=d_tr,
+                    params=trial_params,
+                    feature_name=in_fnames,
+                    categorical_feature=in_cats,
+                    free_raw_data=False,
+                ).construct()
+                bst = lgb.train(
+                    params=trial_params,
+                    train_set=d_tr,
+                    num_boost_round=search_n_est,
+                    valid_sets=[d_iv],
+                    valid_names=["inner_val"],
+                    callbacks=[lgb.early_stopping(search_es, verbose=False)],
+                )
+                best_it = int(bst.best_iteration) if bst.best_iteration > 0 else search_n_est
+                pred_2d = np.clip(bst.predict(_x_va, num_iteration=best_it), 0.0, None).reshape(
+                    n_in_va, n_series
+                ).T
+                if enforce_release_zero_mask:
+                    pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, in_va_idx])
+                ev = evaluator.evaluate_fold(
+                    train_sales_2d=store.sales_mat[:, in_tr_idx],
+                    train_prices_2d=store.price_mat[:, in_tr_idx],
+                    val_true_2d=store.sales_mat[:, in_va_idx],
+                    val_pred_2d=pred_2d,
+                    weight_window_days=min(weight_window_days, len(in_tr_idx)),
+                )
+                score = float(ev["wrmsse"])
+                trial.set_user_attr("time_sec", float(time.perf_counter() - t_trial))
+                del d_tr, d_iv, bst
+                return score
+
+            def _persist_sampler_state_cb(
+                _study: optuna.Study, _trial: optuna.trial.FrozenTrial
+            ) -> None:
+                done_now_list = [t for t in _study.trials if t.state in done_states]
+                hist_sha = compute_optuna_trial_history_sha256(_study.trials)
+                st_payload = serialize_tpe_sampler_state(
+                    sampler,
+                    last_trial_number=int(_trial.number),
+                    completed_trial_count=len(done_now_list),
+                    trial_history_sha256=hist_sha,
+                )
+                if st_payload is not None:
+                    _study.set_user_attr("tpe_sampler_state", st_payload)
+
+            try:
+                study.set_user_attr("metric_version", WRMSSE_METRIC_VERSION)
+                study.set_user_attr("structural_zero_version", expected_sz_version)
+                study.set_user_attr("cv_protocol_version", TEMPORAL_CV_PROTOCOL_VERSION)
+                study.set_user_attr("context_fingerprint_version", CONTEXT_FINGERPRINT_VERSION)
+                study.set_user_attr("context_fingerprint", fold_ctx_fp)
+
+                if len(study.trials) == 0:
+                    study.enqueue_trial(
+                        {
+                            "learning_rate": float(
+                                np.clip(base_lgb_params.get("learning_rate", 0.05), lr_lo, lr_hi)
+                            ),
+                            "num_leaves": int(
+                                np.clip(base_lgb_params.get("num_leaves", 63), nl_lo, nl_hi)
+                            ),
+                            "min_child_samples": int(
+                                np.clip(
+                                    base_lgb_params.get("min_child_samples", 50), mcs_lo, mcs_hi
+                                )
+                            ),
+                            "colsample_bytree": float(
+                                np.clip(base_lgb_params.get("colsample_bytree", 0.8), cs_lo, cs_hi)
+                            ),
+                            "subsample": float(
+                                np.clip(base_lgb_params.get("subsample", 0.8), ss_lo, ss_hi)
+                            ),
+                            "subsample_freq": int(sf_choices[0]),
+                            "reg_alpha": float(np.clip(1e-3, ra_lo, ra_hi)),
+                            "reg_lambda": float(np.clip(1e-3, rl_lo, rl_hi)),
+                        }
+                    )
+
+                done_trials = sum(1 for t in study.trials if t.state in done_states)
+                remaining_trials = max(0, n_trials - done_trials)
+                if remaining_trials > 0:
+                    study.optimize(
+                        _objective,
+                        n_trials=remaining_trials,
+                        show_progress_bar=False,
+                        callbacks=[_persist_sampler_state_cb],
+                    )
+
+                fold_search_sec = 0.0
+                trial_logs: list[dict[str, Any]] = []
+                for t in study.trials:
+                    if t.state not in done_states:
+                        continue
+                    t_sec = float(t.user_attrs.get("time_sec", 0.0))
+                    fold_search_sec += t_sec
+                    status_str = (
+                        "complete" if t.state == optuna.trial.TrialState.COMPLETE else "pruned"
+                    )
+                    trial_logs.append(
+                        {
+                            "trial": int(t.number),
+                            "status": status_str,
+                            "wrmsse": float(t.value) if t.value is not None else None,
+                            "params": dict(t.params),
+                            "time_sec": t_sec,
+                        }
+                    )
+                total_search_time_sec += fold_search_sec
+
+                complete_trials = [
+                    t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
+                ]
+                if complete_trials:
+                    best_trial_params_f = dict(study.best_params)
+                    best_trial_num_f = int(study.best_trial.number)
+                    best_search_val_f = float(study.best_value)
+                else:
+                    best_trial_params_f = {}
+                    best_trial_num_f = -1
+                    best_search_val_f = float("nan")
+            except (KeyboardInterrupt, SystemExit, InterruptedError):
+                raise
+            except (sqlite3.DatabaseError, _SQLAlchemyError, OSError) as exc:
+                sidecars = [p for p in _optuna_db_sidecar_paths(db_path) if p.exists()]
+                raise RuntimeError(
+                    _format_optuna_db_error(
+                        fold_id=fold_id,
+                        study_name=study_name,
+                        category="Optuna SQLite failure during study optimization",
+                        db_path=db_path,
+                        sidecars=sidecars,
+                        root_cause=f"{type(exc).__name__}: {exc}",
+                    )
+                ) from exc
+            finally:
+                _dispose_optuna_study_storage(study, storage=storage)
+            fold_best_params.append(best_trial_params_f)
+            study_summary_f = {
+                "fold": fold_id,
+                "best_trial_number": best_trial_num_f,
+                "best_inner_val_wrmsse": best_search_val_f,
+                "best_params": best_trial_params_f,
+                "search_time_sec": fold_search_sec,
+                "trials": trial_logs,
+            }
+            fold_studies_summary.append(study_summary_f)
+
+            # Bước 2: Tìm `best_iter` với `final_n_est` CHỈ trên `(inner_train, inner_val)`.
+            tuned_params_f = dict(base_lgb_params)
+            tuned_params_f.pop("bagging_fraction", None)
+            tuned_params_f.pop("bagging_freq", None)
+            tuned_params_f.update(best_trial_params_f)
+            tn_sub, tn_sf = _resolve_lgb_bagging_params(tuned_params_f)
+            tuned_params_f["subsample"] = tn_sub
+            tuned_params_f["subsample_freq"] = tn_sf
+            tuned_params_f.setdefault("metric", "rmse")
+            tuned_params_f.setdefault("random_state", seed)
+            tuned_params_f.setdefault("data_random_seed", seed)
+            tuned_params_f.setdefault("feature_fraction_seed", seed)
+            tuned_params_f.setdefault("bagging_seed", seed)
+            tuned_params_f.setdefault("deterministic", True)
+            tuned_params_f.setdefault("force_col_wise", True)
+            tuned_params_f.setdefault("n_jobs", -1)
+            tuned_params_f["verbose"] = -1
+            if tuned_params_f.get("objective") != "tweedie":
+                tuned_params_f.pop("tweedie_variance_power", None)
+
+            d_es_tr = lgb.Dataset(
+                X_in_tr,
+                label=y_in_tr,
+                params=tuned_params_f,
+                feature_name=in_fnames,
+                categorical_feature=in_cats,
+                free_raw_data=True,
+            ).construct()
+            d_es_iv = lgb.Dataset(
+                X_in_va,
+                label=y_in_va,
+                reference=d_es_tr,
+                params=tuned_params_f,
+                feature_name=in_fnames,
+                categorical_feature=in_cats,
+                free_raw_data=False,
+            ).construct()
+            es_bst = lgb.train(
+                params=tuned_params_f,
+                train_set=d_es_tr,
+                num_boost_round=final_n_est,
+                valid_sets=[d_es_iv],
+                valid_names=["inner_val"],
+                callbacks=[lgb.early_stopping(final_es, verbose=False)],
+            )
+            best_iter_f = int(es_bst.best_iteration) if es_bst.best_iteration > 0 else final_n_est
+            fold_best_iters.append(best_iter_f)
+            del d_es_tr, d_es_iv, es_bst, X_in_tr, y_in_tr, X_in_va, y_in_va, in_mats
+            gc.collect()
+            ram_tracker.sample()
+
+            # Bước 3: Refit trên outer train của fold `f` với `(tuned_params_f, best_iter_f)`
+            # và dự báo `va_idx` đúng một lần (KHÔNG chạm `y_va`).
+            mats = store.build_fold_matrices(tr_idx, va_idx, spec)
+            X_tr = mats["X_tr"]
+            y_tr = mats["y_tr"]
+            X_va = mats["X_va"]
+            fnames = mats["feature_names"]
+            cats = mats["categorical_indices"]
+            fold_train_rows.append(int(mats["n_train_rows"]))
+            mats["y_va"] = None
+            ram_tracker.sample()
+
+            dtrain = lgb.Dataset(
+                X_tr,
+                label=y_tr,
+                params=tuned_params_f,
+                feature_name=fnames,
+                categorical_feature=cats,
+                free_raw_data=True,
+            ).construct()
+            del X_tr, y_tr
+            mats["X_tr"] = None
+            mats["y_tr"] = None
+            gc.collect()
+            ram_tracker.sample()
+
+            booster = lgb.train(
+                params=tuned_params_f,
+                train_set=dtrain,
+                num_boost_round=best_iter_f,
+            )
+            raw_pred = booster.predict(X_va, num_iteration=best_iter_f)
+            pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
+            if enforce_release_zero_mask:
+                pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
+            oof_preds[f_pos] = pred_2d.astype(np.float32)
+
+            ev = evaluator.evaluate_fold(
                 train_sales_2d=store.sales_mat[:, tr_idx],
                 train_prices_2d=store.price_mat[:, tr_idx],
                 val_true_2d=store.sales_mat[:, va_idx],
-                val_pred_2d=ck_pred.astype(np.float64),
+                val_pred_2d=pred_2d,
                 weight_window_days=weight_window_days,
             )
-            fold_wrmsse.append(float(ev_ck["wrmsse"]))
-            fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
-            fold_best_iters.append(int(ck_meta["best_iter"]))
-            fold_times.append(float(ck_meta["fold_dt"]))
-            fold_train_rows.append(int(ck_meta["n_train_rows"]))
-            fold_best_params.append(dict(ck_meta["best_params"]))
-            fold_studies_summary.append(dict(ck_meta.get("study_summary", {"fold": fold_id})))
-            total_search_time_sec += float(ck_meta.get("search_time_sec", 0.0))
-            ram_tracker.peak_mb = max(
-                float(ram_tracker.peak_mb), float(ck_meta.get("peak_ram_mb", 0.0))
-            )
-            if save_models and ck_meta.get("model_file"):
-                model_files.append(str(ck_meta["model_file"]))
-            continue
+            fold_wrmsse.append(float(ev["wrmsse"]))
+            fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
 
-        # Bước 1: Tách `(inner_train, inner_val)` hoàn toàn nằm trong `tr_idx` của riêng fold này.
-        in_tr_idx, in_va_idx = _split_outer_train_inner_val(tr_idx, n_va)
-        n_in_va = len(in_va_idx)
-        in_mats = store.build_fold_matrices(in_tr_idx, in_va_idx, spec)
-        X_in_tr = in_mats["X_tr"]
-        y_in_tr = in_mats["y_tr"]
-        X_in_va = in_mats["X_va"]
-        y_in_va = in_mats["y_va"]
-        in_fnames = in_mats["feature_names"]
-        in_cats = in_mats["categorical_indices"]
-        ram_tracker.sample()
+            mf_str = ""
+            if save_models:
+                mf = paths.models_dir / f"{slug}_lgbm_fold_{fold_id}.txt"
+                _atomic_save_model_file(
+                    mf,
+                    lambda tmp_p, _b=booster, _bi=best_iter_f: _b.save_model(
+                        str(tmp_p), num_iteration=_bi
+                    ),
+                )
+                mf_str = str(mf)
+                model_files.append(mf_str)
 
-        ctx_tag = fold_ctx_fp[:16]
-        db_path = ckpt_root / f"{slug}_optuna_fold_{fold_id}_{ctx_tag}.db"
-        study_name = f"{slug}_fold_{fold_id}_{ctx_tag}_study"
-        fold_seed = seed + fold_id
-        if force_fresh_study and db_path.exists():
-            try:
-                db_path.unlink()
-            except OSError:
-                # Trên Windows nếu tệp SQLite đang bị giữ khóa, cấp namespace DB mới
-                # thay vì âm thầm tái sử dụng study cũ.
-                nonce = time.time_ns()
-                db_path = ckpt_root / f"{slug}_optuna_fold_{fold_id}_{ctx_tag}_{nonce}.db"
-                study_name = f"{slug}_fold_{fold_id}_{ctx_tag}_{nonce}_study"
-        storage_url = f"sqlite:///{db_path.resolve().as_posix()}"
-        sampler = optuna.samplers.TPESampler(seed=fold_seed)
-        study = optuna.create_study(
-            study_name=study_name,
-            storage=storage_url,
-            direction="minimize",
-            sampler=sampler,
-            pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=0),
-            load_if_exists=not force_fresh_study,
-        )
-        done_states = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
-        incomplete_states = (optuna.trial.TrialState.RUNNING, optuna.trial.TrialState.FAIL)
-        need_recreate = False
-        if len(study.trials) > 0:
-            has_incomplete = any(t.state in incomplete_states for t in study.trials)
-            if (
-                has_incomplete
-                or study.user_attrs.get("metric_version") != WRMSSE_METRIC_VERSION
-                or study.user_attrs.get("structural_zero_version") != expected_sz_version
-                or study.user_attrs.get("cv_protocol_version") != TEMPORAL_CV_PROTOCOL_VERSION
-                or study.user_attrs.get("context_fingerprint_version")
-                != CONTEXT_FINGERPRINT_VERSION
-                or study.user_attrs.get("context_fingerprint") != fold_ctx_fp
-            ):
-                need_recreate = True
-            else:
-                done_list = [t for t in study.trials if t.state in done_states]
-                done_now = len(done_list)
-                if 0 < done_now < n_trials:
-                    # PT02-L2-06: Xác minh trạng thái RNG khớp chính xác trial cuối và
-                    # toàn bộ lịch sử trial đã hoàn tất; nếu lệch (ngắt trước callback
-                    # lưu RNG hoặc study dở) thì tạo lại study từ đầu theo đúng `fold_seed`.
-                    saved_rng = study.user_attrs.get("tpe_sampler_state")
-                    last_done_num = max(int(t.number) for t in done_list)
-                    hist_sha = compute_optuna_trial_history_sha256(study.trials)
-                    if not restore_tpe_sampler_state(
-                        sampler,
-                        saved_rng,
-                        expected_last_trial_number=last_done_num,
-                        expected_completed_trial_count=done_now,
-                        expected_trial_history_sha256=hist_sha,
-                    ):
-                        need_recreate = True
-        if need_recreate:
-            _dispose_optuna_study_storage(study)
-            try:
-                optuna.delete_study(study_name=study_name, storage=storage_url)
-            except Exception:
-                nonce = time.time_ns()
-                db_path = ckpt_root / f"{slug}_optuna_fold_{fold_id}_{ctx_tag}_{nonce}.db"
-                study_name = f"{slug}_fold_{fold_id}_{ctx_tag}_{nonce}_study"
-                storage_url = f"sqlite:///{db_path.resolve().as_posix()}"
-            sampler = optuna.samplers.TPESampler(seed=fold_seed)
-            study = optuna.create_study(
-                study_name=study_name,
-                storage=storage_url,
-                direction="minimize",
-                sampler=sampler,
-                pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=0),
-                load_if_exists=False,
-            )
-        study.set_user_attr("metric_version", WRMSSE_METRIC_VERSION)
-        study.set_user_attr("structural_zero_version", expected_sz_version)
-        study.set_user_attr("cv_protocol_version", TEMPORAL_CV_PROTOCOL_VERSION)
-        study.set_user_attr("context_fingerprint_version", CONTEXT_FINGERPRINT_VERSION)
-        study.set_user_attr("context_fingerprint", fold_ctx_fp)
-
-        if len(study.trials) == 0:
-            study.enqueue_trial(
+            fold_dt = float(time.perf_counter() - t_fold)
+            fold_times.append(fold_dt)
+            obs_ram = ram_tracker._observed_peak_mb
+            _save_fold_checkpoint(
+                ckpt_dir,
+                fold_id,
                 {
-                    "learning_rate": float(
-                        np.clip(base_lgb_params.get("learning_rate", 0.05), lr_lo, lr_hi)
-                    ),
-                    "num_leaves": int(np.clip(base_lgb_params.get("num_leaves", 63), nl_lo, nl_hi)),
-                    "min_child_samples": int(
-                        np.clip(base_lgb_params.get("min_child_samples", 50), mcs_lo, mcs_hi)
-                    ),
-                    "colsample_bytree": float(
-                        np.clip(base_lgb_params.get("colsample_bytree", 0.8), cs_lo, cs_hi)
-                    ),
-                    "subsample": float(
-                        np.clip(base_lgb_params.get("subsample", 0.8), ss_lo, ss_hi)
-                    ),
-                    "subsample_freq": int(sf_choices[0]),
-                    "reg_alpha": float(np.clip(1e-3, ra_lo, ra_hi)),
-                    "reg_lambda": float(np.clip(1e-3, rl_lo, rl_hi)),
-                }
+                    "wrmsse": float(ev["wrmsse"]),
+                    "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
+                    "best_iter": best_iter_f,
+                    "fold_dt": fold_dt,
+                    "n_train_rows": int(fold_train_rows[-1]),
+                    "peak_ram_mb": (float(obs_ram) if obs_ram is not None else None),
+                    "ram_status": ("measured" if obs_ram is not None else "unavailable"),
+                    "model_file": mf_str,
+                    "best_params": best_trial_params_f,
+                    "study_summary": study_summary_f,
+                    "search_time_sec": fold_search_sec,
+                },
+                pred_2d,
+                filter_structural_zeros=bool(spec.filter_structural_zeros),
+                enforce_release_zero_mask=enforce_release_zero_mask,
+                context_fingerprint=fold_ctx_fp,
+                val_label_sha256=fold_val_lbl_fps[f_pos],
+                exp_id=exp_id,
             )
+            _dispose_optuna_study_storage(study, storage=storage)
+            if db_path.exists():
+                try:
+                    db_path.unlink()
+                except OSError:
+                    pass
+            if not db_path.exists():
+                for sc in _optuna_db_sidecar_paths(db_path):
+                    try:
+                        sc.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            del dtrain, X_va, booster, mats
+            gc.collect()
+            ram_tracker.sample()
 
-        def _objective(
-            trial: optuna.Trial,
-            _x_tr: np.ndarray = X_in_tr,
-            _y_tr: np.ndarray = y_in_tr,
-            _x_va: np.ndarray = X_in_va,
-            _y_va: np.ndarray = y_in_va,
-        ) -> float:
-            t_trial = time.perf_counter()
-            trial_params = dict(base_lgb_params)
-            trial_params.update(
-                {
-                    "learning_rate": trial.suggest_float("learning_rate", lr_lo, lr_hi, log=True),
-                    "num_leaves": trial.suggest_int("num_leaves", int(nl_lo), int(nl_hi)),
-                    "min_child_samples": trial.suggest_int(
-                        "min_child_samples", int(mcs_lo), int(mcs_hi)
-                    ),
-                    "colsample_bytree": trial.suggest_float("colsample_bytree", cs_lo, cs_hi),
-                    "subsample": trial.suggest_float("subsample", ss_lo, ss_hi),
-                    "subsample_freq": trial.suggest_categorical("subsample_freq", sf_choices),
-                    "reg_alpha": trial.suggest_float("reg_alpha", ra_lo, ra_hi, log=True),
-                    "reg_lambda": trial.suggest_float("reg_lambda", rl_lo, rl_hi, log=True),
-                    "metric": trial_params.get("metric", "rmse"),
-                    "random_state": seed,
-                    "data_random_seed": seed,
-                    "feature_fraction_seed": seed,
-                    "bagging_seed": seed,
-                    "deterministic": True,
-                    "force_col_wise": True,
-                    "verbose": -1,
-                }
+        # PT02-L2-08: Chọn fold triển khai theo ngày cuối train thực gần nhất, phá hòa theo fold_id.
+        deployment_selection_policy = "latest_train_end_day_then_max_fold_id"
+        if fold_best_params and fold_splits:
+            def _split_train_end_day(sp: dict[str, Any]) -> int:
+                if "train_days" in sp and len(sp["train_days"]) > 0:
+                    return int(np.max(sp["train_days"]))
+                return int(np.max(sp["train_idx"]))
+
+            best_deploy_pos = max(
+                range(len(fold_splits)),
+                key=lambda pos: (
+                    _split_train_end_day(fold_splits[pos]),
+                    int(fold_splits[pos]["fold"]),
+                ),
             )
-            if trial_params.get("objective") != "tweedie":
-                trial_params.pop("tweedie_variance_power", None)
+            deployment_best_params = dict(fold_best_params[best_deploy_pos])
+            deployment_source_fold = int(fold_splits[best_deploy_pos]["fold"])
+            deployment_source_train_end_day = _split_train_end_day(fold_splits[best_deploy_pos])
+        else:
+            deployment_best_params = {}
+            deployment_source_fold = -1
+            deployment_source_train_end_day = -1
 
-            d_tr = lgb.Dataset(
-                _x_tr,
-                label=_y_tr,
-                params=trial_params,
-                feature_name=in_fnames,
-                categorical_feature=in_cats,
-                free_raw_data=False,
-            ).construct()
-            d_iv = lgb.Dataset(
-                _x_va,
-                label=_y_va,
-                reference=d_tr,
-                params=trial_params,
-                feature_name=in_fnames,
-                categorical_feature=in_cats,
-                free_raw_data=False,
-            ).construct()
-            bst = lgb.train(
-                params=trial_params,
-                train_set=d_tr,
-                num_boost_round=search_n_est,
-                valid_sets=[d_iv],
-                valid_names=["inner_val"],
-                callbacks=[lgb.early_stopping(search_es, verbose=False)],
-            )
-            best_it = int(bst.best_iteration) if bst.best_iteration > 0 else search_n_est
-            pred_2d = np.clip(bst.predict(_x_va, num_iteration=best_it), 0.0, None).reshape(
-                n_in_va, n_series
-            ).T
-            if enforce_release_zero_mask:
-                pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, in_va_idx])
-            ev = evaluator.evaluate_fold(
-                train_sales_2d=store.sales_mat[:, in_tr_idx],
-                train_prices_2d=store.price_mat[:, in_tr_idx],
-                val_true_2d=store.sales_mat[:, in_va_idx],
-                val_pred_2d=pred_2d,
-                weight_window_days=min(weight_window_days, len(in_tr_idx)),
-            )
-            score = float(ev["wrmsse"])
-            trial.set_user_attr("time_sec", float(time.perf_counter() - t_trial))
-            del d_tr, d_iv, bst
-            return score
-
-        def _persist_sampler_state_cb(
-            _study: optuna.Study, _trial: optuna.trial.FrozenTrial
-        ) -> None:
-            done_now_list = [t for t in _study.trials if t.state in done_states]
-            hist_sha = compute_optuna_trial_history_sha256(_study.trials)
-            st_payload = serialize_tpe_sampler_state(
-                sampler,
-                last_trial_number=int(_trial.number),
-                completed_trial_count=len(done_now_list),
-                trial_history_sha256=hist_sha,
-            )
-            if st_payload is not None:
-                _study.set_user_attr("tpe_sampler_state", st_payload)
-
-        try:
-            done_trials = sum(1 for t in study.trials if t.state in done_states)
-            remaining_trials = max(0, n_trials - done_trials)
-            if remaining_trials > 0:
-                study.optimize(
-                    _objective,
-                    n_trials=remaining_trials,
-                    show_progress_bar=False,
-                    callbacks=[_persist_sampler_state_cb],
-                )
-
-            fold_search_sec = 0.0
-            trial_logs: list[dict[str, Any]] = []
-            for t in study.trials:
-                if t.state not in done_states:
-                    continue
-                t_sec = float(t.user_attrs.get("time_sec", 0.0))
-                fold_search_sec += t_sec
-                status_str = (
-                    "complete" if t.state == optuna.trial.TrialState.COMPLETE else "pruned"
-                )
-                trial_logs.append(
-                    {
-                        "trial": int(t.number),
-                        "status": status_str,
-                        "wrmsse": float(t.value) if t.value is not None else None,
-                        "params": dict(t.params),
-                        "time_sec": t_sec,
-                    }
-                )
-            total_search_time_sec += fold_search_sec
-
-            complete_trials = [
-                t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
-            ]
-            if complete_trials:
-                best_trial_params_f = dict(study.best_params)
-                best_trial_num_f = int(study.best_trial.number)
-                best_search_val_f = float(study.best_value)
-            else:
-                best_trial_params_f = {}
-                best_trial_num_f = -1
-                best_search_val_f = float("nan")
-        finally:
-            _dispose_optuna_study_storage(study)
-        fold_best_params.append(best_trial_params_f)
-        study_summary_f = {
-            "fold": fold_id,
-            "best_trial_number": best_trial_num_f,
-            "best_inner_val_wrmsse": best_search_val_f,
-            "best_params": best_trial_params_f,
-            "search_time_sec": fold_search_sec,
-            "trials": trial_logs,
-        }
-        fold_studies_summary.append(study_summary_f)
-
-        # Bước 2: Tìm `best_iter` với ngân sách `final_n_est` CHỈ trên `(inner_train, inner_val)`.
-        tuned_params_f = dict(base_lgb_params)
-        tuned_params_f.update(best_trial_params_f)
-        tuned_params_f.setdefault("metric", "rmse")
-        tuned_params_f.setdefault("random_state", seed)
-        tuned_params_f.setdefault("data_random_seed", seed)
-        tuned_params_f.setdefault("feature_fraction_seed", seed)
-        tuned_params_f.setdefault("bagging_seed", seed)
-        tuned_params_f.setdefault("deterministic", True)
-        tuned_params_f.setdefault("force_col_wise", True)
-        tuned_params_f.setdefault("n_jobs", -1)
-        tuned_params_f["verbose"] = -1
-        if tuned_params_f.get("objective") != "tweedie":
-            tuned_params_f.pop("tweedie_variance_power", None)
-
-        d_es_tr = lgb.Dataset(
-            X_in_tr,
-            label=y_in_tr,
-            params=tuned_params_f,
-            feature_name=in_fnames,
-            categorical_feature=in_cats,
-            free_raw_data=True,
-        ).construct()
-        d_es_iv = lgb.Dataset(
-            X_in_va,
-            label=y_in_va,
-            reference=d_es_tr,
-            params=tuned_params_f,
-            feature_name=in_fnames,
-            categorical_feature=in_cats,
-            free_raw_data=False,
-        ).construct()
-        es_bst = lgb.train(
-            params=tuned_params_f,
-            train_set=d_es_tr,
-            num_boost_round=final_n_est,
-            valid_sets=[d_es_iv],
-            valid_names=["inner_val"],
-            callbacks=[lgb.early_stopping(final_es, verbose=False)],
-        )
-        best_iter_f = int(es_bst.best_iteration) if es_bst.best_iteration > 0 else final_n_est
-        fold_best_iters.append(best_iter_f)
-        del d_es_tr, d_es_iv, es_bst, X_in_tr, y_in_tr, X_in_va, y_in_va, in_mats
-        gc.collect()
-        ram_tracker.sample()
-
-        # Bước 3: Refit trên toàn bộ outer train của fold `f` với `(tuned_params_f, best_iter_f)`
-        # và dự báo `va_idx` đúng một lần (KHÔNG chạm `y_va`).
-        mats = store.build_fold_matrices(tr_idx, va_idx, spec)
-        X_tr = mats["X_tr"]
-        y_tr = mats["y_tr"]
-        X_va = mats["X_va"]
-        fnames = mats["feature_names"]
-        cats = mats["categorical_indices"]
-        fold_train_rows.append(int(mats["n_train_rows"]))
-        mats["y_va"] = None
-        ram_tracker.sample()
-
-        dtrain = lgb.Dataset(
-            X_tr,
-            label=y_tr,
-            params=tuned_params_f,
-            feature_name=fnames,
-            categorical_feature=cats,
-            free_raw_data=True,
-        ).construct()
-        del X_tr, y_tr
-        mats["X_tr"] = None
-        mats["y_tr"] = None
-        gc.collect()
-        ram_tracker.sample()
-
-        booster = lgb.train(
-            params=tuned_params_f,
-            train_set=dtrain,
-            num_boost_round=best_iter_f,
-        )
-        raw_pred = booster.predict(X_va, num_iteration=best_iter_f)
-        pred_2d = np.clip(raw_pred, 0.0, None).reshape(n_va, n_series).T
-        if enforce_release_zero_mask:
-            pred_2d = apply_causal_release_zero_mask(pred_2d, store.price_mat[:, va_idx])
-        oof_preds[f_pos] = pred_2d.astype(np.float32)
-
-        ev = evaluator.evaluate_fold(
-            train_sales_2d=store.sales_mat[:, tr_idx],
-            train_prices_2d=store.price_mat[:, tr_idx],
-            val_true_2d=store.sales_mat[:, va_idx],
-            val_pred_2d=pred_2d,
-            weight_window_days=weight_window_days,
-        )
-        fold_wrmsse.append(float(ev["wrmsse"]))
-        fold_level_wrmsse[fold_id] = ev["level_wrmsse"]
-
-        mf_str = ""
-        if save_models:
-            mf = paths.models_dir / f"{slug}_lgbm_fold_{fold_id}.txt"
-            booster.save_model(str(mf), num_iteration=best_iter_f)
-            mf_str = str(mf)
-            model_files.append(mf_str)
-
-        fold_dt = float(time.perf_counter() - t_fold)
-        fold_times.append(fold_dt)
-        _save_fold_checkpoint(
-            ckpt_dir,
-            fold_id,
-            {
-                "wrmsse": float(ev["wrmsse"]),
-                "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
-                "best_iter": best_iter_f,
-                "fold_dt": fold_dt,
-                "n_train_rows": int(fold_train_rows[-1]),
-                "peak_ram_mb": float(ram_tracker.peak_mb),
-                "model_file": mf_str,
-                "best_params": best_trial_params_f,
-                "study_summary": study_summary_f,
-                "search_time_sec": fold_search_sec,
-            },
-            pred_2d,
-            filter_structural_zeros=bool(spec.filter_structural_zeros),
-            enforce_release_zero_mask=enforce_release_zero_mask,
-            context_fingerprint=fold_ctx_fp,
-            val_label_sha256=fold_val_lbl_fps[f_pos],
-        )
-        _dispose_optuna_study_storage(study)
-        if db_path.exists():
-            try:
-                db_path.unlink()
-            except OSError:
-                pass
-        del dtrain, X_va, booster, mats
-        gc.collect()
-        ram_tracker.sample()
-
-    # PT02-L2-08: Chọn fold triển khai theo ngày cuối train thực gần nhất, phá hòa theo fold_id.
-    deployment_selection_policy = "latest_train_end_day_then_max_fold_id"
-    if fold_best_params and fold_splits:
-        def _split_train_end_day(sp: dict[str, Any]) -> int:
-            if "train_days" in sp and len(sp["train_days"]) > 0:
-                return int(np.max(sp["train_days"]))
-            return int(np.max(sp["train_idx"]))
-
-        best_deploy_pos = max(
-            range(len(fold_splits)),
-            key=lambda pos: (_split_train_end_day(fold_splits[pos]), int(fold_splits[pos]["fold"])),
-        )
-        deployment_best_params = dict(fold_best_params[best_deploy_pos])
-        deployment_source_fold = int(fold_splits[best_deploy_pos]["fold"])
-        deployment_source_train_end_day = _split_train_end_day(fold_splits[best_deploy_pos])
-    else:
-        deployment_best_params = {}
-        deployment_source_fold = -1
-        deployment_source_train_end_day = -1
-
-    study_path = paths.models_dir / f"{slug}_optuna_study.json"
-    with study_path.open("w", encoding="utf-8") as fh:
-        json.dump(
+        study_path = paths.models_dir / f"{slug}_optuna_study.json"
+        _atomic_write_json(
+            study_path,
             {
                 "exp_id": exp_id,
                 "tuning_protocol": "nested_per_fold_inner_val",
@@ -5731,12 +7579,29 @@ def run_optuna_lgbm_experiment(
                 "deployment_source_train_end_day": deployment_source_train_end_day,
                 "deployment_selection_policy": deployment_selection_policy,
             },
-            fh,
-            indent=2,
-            ensure_ascii=False,
         )
+    finally:
+        ram_tracker.stop()
 
-    train_time_sec = float(sum(fold_times)) if resumed_any else float(time.perf_counter() - t_start)
+    if resumed_any:
+        if missing_resume_runtime:
+            train_time_sec: float | None = None
+            runtime_status = "partial_resumed"
+        else:
+            train_time_sec = float(sum(fold_times))
+            runtime_status = "measured"
+    else:
+        train_time_sec = float(time.perf_counter() - t_start)
+        runtime_status = "measured"
+    peak_ram_mb: float | None = (
+        float(ram_tracker.peak_mb)
+        if (
+            ram_tracker.ram_status == "measured"
+            and ram_tracker.peak_mb is not None
+            and ram_tracker.peak_mb > 0.0
+        )
+        else None
+    )
     val_mean = float(np.mean(fold_wrmsse))
     decision: Literal["keep", "discard"] = "keep" if val_mean < reference_wrmsse else "discard"
     delta = val_mean - reference_wrmsse
@@ -5755,7 +7620,7 @@ def run_optuna_lgbm_experiment(
         fold_wrmsse=fold_wrmsse,
         fold_level_wrmsse=fold_level_wrmsse,
         train_time_sec=train_time_sec,
-        peak_ram_mb=float(ram_tracker.peak_mb),
+        peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
         extra_meta={
@@ -5776,6 +7641,11 @@ def run_optuna_lgbm_experiment(
             "optuna_study_path": str(study_path),
             "optuna_search_time_sec": total_search_time_sec,
             "optuna_best_params": deployment_best_params,
+            "runtime_status": runtime_status,
+            "ram_status": ram_tracker.ram_status,
+            "ram_unit": ram_tracker.ram_unit,
+            "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+            "resource_metrics_origin": "measured_in_run",
             "reproducibility": get_reproducibility_metadata(seed),
         },
         paths=paths,
@@ -5785,6 +7655,7 @@ def run_optuna_lgbm_experiment(
         fold_splits=fold_splits,
         require_release_zero_compliance=enforce_release_zero_mask,
         context_fingerprints=context_fingerprints,
+        save_models=bool(save_models),
     )
     _cleanup_checkpoint_dir(ckpt_dir)
     return res
@@ -5910,6 +7781,40 @@ def optimize_wrmsse_blend_weights(
     return best_w, float(best_val)
 
 
+def _format_cold_start_note_tag(
+    cs_diag: Mapping[str, Any] | None,
+    *,
+    prefix: str = "; ",
+    suffix: str = "",
+) -> str:
+    """Định dạng chuỗi chẩn đoán cold-start an toàn với giá trị `None` (không lỗi `:.4f`)."""
+    if not isinstance(cs_diag, Mapping):
+        return ""
+    if (
+        "max_cold_recent_ratio" not in cs_diag
+        or "max_unseen_in_train_ratio" not in cs_diag
+        or "cold_start_ok" not in cs_diag
+    ):
+        return ""
+    max_rec = cs_diag.get("max_cold_recent_ratio")
+    max_uns = cs_diag.get("max_unseen_in_train_ratio")
+    max_rec_s = f"{float(max_rec):.4f}" if max_rec is not None else "N/A"
+    max_uns_s = f"{float(max_uns):.4f}" if max_uns is not None else "N/A"
+    cs_status_raw = cs_diag.get("cold_start_status")
+    max_allowed = float(cs_diag.get("max_allowed_ratio", 1.25))
+    if cs_status_raw in {
+        CheckStatus.INVALID.value,
+        CheckStatus.NO_SAMPLES.value,
+        CheckStatus.NOT_MEASURED.value,
+    }:
+        status_label = str(cs_status_raw)
+    elif cs_diag.get("cold_start_ok"):
+        status_label = f"PASS<={max_allowed:.2f}x"
+    else:
+        status_label = f"FAIL>{max_allowed:.2f}x" if suffix else f"FAIL<={max_allowed:.2f}x"
+    return f"{prefix}cold_start_max_ratio={max_rec_s}/{max_uns_s} ({status_label}){suffix}"
+
+
 def evaluate_cold_start_bound(
     oof_preds: np.ndarray,
     baseline_oof: np.ndarray,
@@ -5928,8 +7833,57 @@ def evaluate_cold_start_bound(
     uniq_wks = np.unique(wk_arr)
     day_wk_ord = np.searchsorted(uniq_wks, wk_arr).astype(np.int64)
 
-    recent_ratios: dict[int, float] = {}
-    unseen_ratios: dict[int, float] = {}
+    recent_ratios: dict[int, float | None] = {}
+    unseen_ratios: dict[int, float | None] = {}
+    recent_n_series: dict[int, int] = {}
+    unseen_n_series: dict[int, int] = {}
+    fold_statuses: dict[int, str] = {}
+
+    invalid_found = False
+    recent_invalid = False
+    unseen_invalid = False
+    zero_ref_found = False
+    total_recent_samples = 0
+    total_unseen_samples = 0
+    finite_recent_vals: list[float] = []
+    finite_unseen_vals: list[float] = []
+
+    def _eval_subset(
+        y_true: np.ndarray,
+        p_mod: np.ndarray,
+        p_ref: np.ndarray,
+        sub_mask: np.ndarray,
+    ) -> tuple[float | None, int, str]:
+        n_sub = int(sub_mask.sum())
+        if n_sub == 0:
+            return None, 0, CheckStatus.NO_SAMPLES.value
+        err_m = y_true[sub_mask] - p_mod[sub_mask]
+        err_r = y_true[sub_mask] - p_ref[sub_mask]
+        if not (np.isfinite(err_m).all() and np.isfinite(err_r).all()):
+            return None, n_sub, CheckStatus.INVALID.value
+        rmse_m = float(np.sqrt(np.mean(err_m**2)))
+        rmse_r = float(np.sqrt(np.mean(err_r**2)))
+        if not (math.isfinite(rmse_m) and math.isfinite(rmse_r)):
+            return None, n_sub, CheckStatus.INVALID.value
+        if rmse_r == 0.0:
+            if rmse_m == 0.0:
+                st_zero = (
+                    CheckStatus.PASS.value
+                    if 0.0 <= float(max_ratio)
+                    else CheckStatus.FAIL.value
+                )
+                return 0.0, n_sub, st_zero
+            return None, n_sub, "ZERO_REF"
+        ratio_val = float(rmse_m / rmse_r)
+        if not math.isfinite(ratio_val):
+            return None, n_sub, CheckStatus.INVALID.value
+        st = (
+            CheckStatus.PASS.value
+            if ratio_val <= float(max_ratio)
+            else CheckStatus.FAIL.value
+        )
+        return ratio_val, n_sub, st
+
     for f_pos, sp in enumerate(fold_splits):
         fold_id = int(sp["fold"])
         tr_idx = sp["train_idx"]
@@ -5948,29 +7902,83 @@ def evaluate_cold_start_bound(
         p_mod = np.asarray(oof_preds[f_pos], dtype=np.float64)
         p_ref = np.asarray(baseline_oof[f_pos], dtype=np.float64)
 
-        if cold_mask.any():
-            rmse_m = float(np.sqrt(np.mean((y_true[cold_mask] - p_mod[cold_mask]) ** 2)))
-            rmse_r = float(np.sqrt(np.mean((y_true[cold_mask] - p_ref[cold_mask]) ** 2)))
-            recent_ratios[fold_id] = 0.0 if rmse_r == 0.0 and rmse_m == 0.0 else rmse_m / max(
-                rmse_r, 1e-12
-            )
-        if unseen_mask.any():
-            rmse_mu = float(np.sqrt(np.mean((y_true[unseen_mask] - p_mod[unseen_mask]) ** 2)))
-            rmse_ru = float(np.sqrt(np.mean((y_true[unseen_mask] - p_ref[unseen_mask]) ** 2)))
-            unseen_ratios[fold_id] = (
-                0.0 if rmse_ru == 0.0 and rmse_mu == 0.0 else rmse_mu / max(rmse_ru, 1e-12)
-            )
+        rec_ratio, n_rec, rec_st = _eval_subset(y_true, p_mod, p_ref, cold_mask)
+        uns_ratio, n_uns, uns_st = _eval_subset(y_true, p_mod, p_ref, unseen_mask)
 
-    max_recent = max(recent_ratios.values()) if recent_ratios else 0.0
-    max_unseen = max(unseen_ratios.values()) if unseen_ratios else 0.0
-    passed = (max_recent <= float(max_ratio)) and (max_unseen <= float(max_ratio))
+        recent_ratios[fold_id] = rec_ratio
+        unseen_ratios[fold_id] = uns_ratio
+        recent_n_series[fold_id] = n_rec
+        unseen_n_series[fold_id] = n_uns
+        total_recent_samples += n_rec
+        total_unseen_samples += n_uns
+
+        if rec_ratio is not None:
+            finite_recent_vals.append(rec_ratio)
+        elif rec_st in {CheckStatus.INVALID.value, "ZERO_REF"}:
+            recent_invalid = True
+
+        if uns_ratio is not None:
+            finite_unseen_vals.append(uns_ratio)
+        elif uns_st in {CheckStatus.INVALID.value, "ZERO_REF"}:
+            unseen_invalid = True
+
+        if "ZERO_REF" in (rec_st, uns_st):
+            zero_ref_found = True
+            invalid_found = True
+            fold_statuses[fold_id] = "ZERO_REF"
+        elif CheckStatus.INVALID.value in (rec_st, uns_st):
+            invalid_found = True
+            fold_statuses[fold_id] = CheckStatus.INVALID.value
+        elif CheckStatus.FAIL.value in (rec_st, uns_st):
+            fold_statuses[fold_id] = CheckStatus.FAIL.value
+        elif CheckStatus.PASS.value in (rec_st, uns_st):
+            fold_statuses[fold_id] = CheckStatus.PASS.value
+        else:
+            fold_statuses[fold_id] = CheckStatus.NO_SAMPLES.value
+
+    max_recent: float | None = (
+        None if (recent_invalid or not finite_recent_vals) else float(max(finite_recent_vals))
+    )
+    max_unseen: float | None = (
+        None if (unseen_invalid or not finite_unseen_vals) else float(max(finite_unseen_vals))
+    )
+    if max_recent is not None and not math.isfinite(max_recent):
+        max_recent = None
+        invalid_found = True
+    if max_unseen is not None and not math.isfinite(max_unseen):
+        max_unseen = None
+        invalid_found = True
+
+    if invalid_found:
+        cold_start_status = CheckStatus.INVALID.value
+        passed = False
+    elif total_recent_samples == 0 and total_unseen_samples == 0:
+        cold_start_status = CheckStatus.NO_SAMPLES.value
+        passed = False
+        max_recent = None
+        max_unseen = None
+    else:
+        passed = (max_recent is None or max_recent <= float(max_ratio)) and (
+            max_unseen is None or max_unseen <= float(max_ratio)
+        )
+        cold_start_status = (
+            CheckStatus.PASS.value if passed else CheckStatus.FAIL.value
+        )
+
     return {
         "recent_weeks_threshold": int(recent_weeks),
         "max_allowed_ratio": float(max_ratio),
         "cold_recent_ratio_per_fold": recent_ratios,
         "unseen_in_train_ratio_per_fold": unseen_ratios,
-        "max_cold_recent_ratio": float(max_recent),
-        "max_unseen_in_train_ratio": float(max_unseen),
+        "cold_recent_n_series_per_fold": recent_n_series,
+        "unseen_in_train_n_series_per_fold": unseen_n_series,
+        "fold_statuses": fold_statuses,
+        "total_recent_samples": int(total_recent_samples),
+        "total_unseen_samples": int(total_unseen_samples),
+        "max_cold_recent_ratio": max_recent,
+        "max_unseen_in_train_ratio": max_unseen,
+        "cold_start_status": cold_start_status,
+        "zero_ref_found": bool(zero_ref_found),
         "cold_start_ok": bool(passed),
     }
 
@@ -6002,6 +8010,7 @@ def run_e10_oof_blend_and_reconciliation(
     - Áp mặt nạ nhân quả `sell_price is NaN / <= 0 -> pred = 0.0` (`L2`) trước khi tổng hợp.
     """
     best_single_wrmsse = _validate_reference_wrmsse(best_single_wrmsse, "E10", reference_exp_id)
+    cfg = _normalize_stage4_config(cfg)
     if not candidate_oofs:
         raise ValueError("candidate_oofs must contain at least one candidate OOF array")
 
@@ -6039,226 +8048,238 @@ def run_e10_oof_blend_and_reconciliation(
     n_series = int(sales_mat.shape[0])
     horizon = len(fold_splits[0]["val_days"])
 
-    fold_contexts = _precompute_fold_wrmsse_context(
-        evaluator, sales_mat, price_mat, fold_splits, weight_window_days
-    )
-
-    # Chuẩn hóa từng ứng viên (không âm + mặt nạ SKU chưa mở bán theo `sell_price` nhân quả)
-    # và cộng gộp sẵn lên 12 cấp cho mỗi fold để tối ưu nhanh và chính xác.
-    masked_cands_per_fold: list[list[np.ndarray]] = []
-    agg_cands_per_fold: list[list[np.ndarray]] = []
-    for f_pos, sp in enumerate(fold_splits):
-        va_prices = price_mat[:, sp["val_idx"]]
-        fold_masked: list[np.ndarray] = []
-        fold_aggs: list[np.ndarray] = []
-        for name in cand_names:
-            pred_2d = apply_causal_release_zero_mask(candidate_oofs[name][f_pos], va_prices)
-            fold_masked.append(pred_2d)
-            fold_aggs.append(np.asarray(evaluator.agg_matrix @ pred_2d, dtype=np.float64))
-        masked_cands_per_fold.append(fold_masked)
-        agg_cands_per_fold.append(fold_aggs)
-    ram_tracker.sample()
-
-    # 1. OOF Blending theo thời gian nghiêm ngặt (chỉ dùng `eligible_folds(f)` trong quá khứ).
-    oof_blend_bu = np.empty((n_folds, n_series, horizon), dtype=np.float32)
-    lofo_weights: list[list[float]] = []
-    eligible_past_folds_per_fold: list[list[int]] = []
-    bu_fold_wrmsse: list[float] = []
-    bu_level_wrmsse: dict[int, dict[int, float]] = {}
-
-    for f_pos, sp in enumerate(fold_splits):
-        eligible_folds = _eligible_past_fold_positions(fold_splits, f_pos)
-        eligible_past_folds_per_fold.append(list(eligible_folds))
-        if not eligible_folds:
-            w_fold = np.full(n_models, 1.0 / float(n_models), dtype=np.float64)
-        else:
-            w_fold, _ = optimize_wrmsse_blend_weights(
-                agg_cands_per_fold,
-                fold_contexts,
-                train_fold_positions=eligible_folds,
-                seed=derive_stable_fold_seed(seed, "E10", int(sp["fold"]), "blend"),
-                n_random_starts=n_random_starts,
-                max_iter=max_opt_iter,
-            )
-        lofo_weights.append([float(v) for v in w_fold])
-
-        pred_2d = np.zeros((n_series, horizon), dtype=np.float64)
-        for k in range(n_models):
-            if w_fold[k] != 0.0:
-                pred_2d += w_fold[k] * masked_cands_per_fold[f_pos][k]
-        pred_2d = apply_causal_release_zero_mask(pred_2d, price_mat[:, sp["val_idx"]])
-        oof_blend_bu[f_pos] = pred_2d.astype(np.float32)
-
-        ev = evaluator.evaluate_fold(
-            train_sales_2d=sales_mat[:, sp["train_idx"]],
-            train_prices_2d=price_mat[:, sp["train_idx"]],
-            val_true_2d=sales_mat[:, sp["val_idx"]],
-            val_pred_2d=pred_2d,
-            weight_window_days=weight_window_days,
+    try:
+        fold_contexts = _precompute_fold_wrmsse_context(
+            evaluator, sales_mat, price_mat, fold_splits, weight_window_days
         )
-        bu_fold_wrmsse.append(float(ev["wrmsse"]))
-        bu_level_wrmsse[int(sp["fold"])] = ev["level_wrmsse"]
 
-    bu_mean = float(np.mean(bu_fold_wrmsse))
-    bu_std = float(np.std(bu_fold_wrmsse))
-
-    # 2. Trọng số đồng thuận trên toàn bộ 5 OOF folds (lưu phục vụ suy luận GĐ 5).
-    canonical_all_pos = canonical_all_fold_positions(fold_splits)
-    consensus_w, in_sample_blend_wrmsse = optimize_wrmsse_blend_weights(
-        agg_cands_per_fold,
-        fold_contexts,
-        train_fold_positions=canonical_all_pos,
-        seed=derive_stable_fold_seed(seed, "E10", -1, "consensus"),
-        n_random_starts=n_random_starts,
-        max_iter=max_opt_iter,
-    )
-
-    # 3. Kiểm chứng Reconciliation theo thời gian nghiêm ngặt theo từng fold:
-    # cả hệ số ngành hàng `scales_f` VÀ quyết định có áp dụng hiệu chỉnh cho fold `f` đều
-    # chỉ dựa trên `eligible_folds(f)` (không dùng trung bình toàn cục gồm fold tương lai).
-    rec_used = False
-    rec_mean = bu_mean
-    rec_fold_wrmsse = list(bu_fold_wrmsse)
-    rec_level_wrmsse = dict(bu_level_wrmsse)
-    oof_final = oof_blend_bu.copy()
-    final_fold_wrmsse = list(bu_fold_wrmsse)
-    final_level_wrmsse = dict(bu_level_wrmsse)
-    cat_labels = sorted(sales_val_df["cat_id"].astype(str).unique().tolist())
-    cat_masks = [(sales_val_df["cat_id"].astype(str).to_numpy() == c) for c in cat_labels]
-    consensus_cat_scales = {c: 1.0 for c in cat_labels}
-    lofo_cat_scales_per_fold: list[dict[str, float]] = [
-        {c: 1.0 for c in cat_labels} for _ in range(n_folds)
-    ]
-    reconciliation_applied_per_fold: list[bool] = [False] * n_folds
-
-    if check_rec and len(cat_labels) >= 1:
-        # Tính tuyến tính: S @ (mask_c * sum_k w_k P_k) == sum_k w_k * (S @ (mask_c * P_k)).
-        cand_cat_agg: list[list[list[np.ndarray]]] = []
-        for f_pos in range(n_folds):
-            fold_cands: list[list[np.ndarray]] = []
-            for k in range(n_models):
-                p_k = masked_cands_per_fold[f_pos][k]
-                c_parts = [
-                    np.asarray(
-                        evaluator.agg_matrix @ np.where(cmask[:, None], p_k, 0.0),
-                        dtype=np.float64,
-                    )
-                    for cmask in cat_masks
-                ]
-                fold_cands.append(c_parts)
-            cand_cat_agg.append(fold_cands)
-
-        def _fit_cat_scales_for_weights(
-            weights_vec: Sequence[float] | np.ndarray,
-            train_fps: Sequence[int],
-        ) -> tuple[np.ndarray, float, float]:
-            blended_parts: dict[int, list[np.ndarray]] = {}
-            for fp in train_fps:
-                parts_fp: list[np.ndarray] = []
-                for c_i in range(len(cat_labels)):
-                    acc = np.zeros_like(cand_cat_agg[fp][0][c_i])
-                    for k in range(n_models):
-                        wk = float(weights_vec[k])
-                        if wk != 0.0:
-                            acc += wk * cand_cat_agg[fp][k][c_i]
-                    parts_fp.append(acc)
-                blended_parts[fp] = parts_fp
-
-            def _obj(scales: np.ndarray) -> float:
-                tot = 0.0
-                for fp in train_fps:
-                    agg_s = np.zeros_like(blended_parts[fp][0])
-                    for c_i in range(len(cat_labels)):
-                        agg_s += scales[c_i] * blended_parts[fp][c_i]
-                    tot += _eval_agg_pred_wrmsse(agg_s, fold_contexts[fp])
-                return tot / float(len(train_fps))
-
-            ones = np.ones(len(cat_labels), dtype=np.float64)
-            bu_past_score = float(_obj(ones))
-            res = minimize(
-                _obj,
-                ones,
-                method="L-BFGS-B",
-                bounds=[(cal_lo, cal_hi)] * len(cat_labels),
-            )
-            best_scales = np.clip(res.x, cal_lo, cal_hi)
-            rec_past_score = float(_obj(best_scales))
-            return best_scales, bu_past_score, rec_past_score
-
-        oof_rec = oof_blend_bu.copy()
-        rec_fold_wrmsse = []
-        rec_level_wrmsse = {}
-        final_fold_wrmsse = []
-        final_level_wrmsse = {}
-        lofo_cat_scales_per_fold = []
-        reconciliation_applied_per_fold = []
+        # Chuẩn hóa từng ứng viên (không âm + mặt nạ SKU chưa mở bán theo `sell_price` nhân quả)
+        # và cộng gộp sẵn lên 12 cấp cho mỗi fold để tối ưu nhanh và chính xác.
+        masked_cands_per_fold: list[list[np.ndarray]] = []
+        agg_cands_per_fold: list[list[np.ndarray]] = []
         for f_pos, sp in enumerate(fold_splits):
-            eligible_folds = eligible_past_folds_per_fold[f_pos]
+            va_prices = price_mat[:, sp["val_idx"]]
+            fold_masked: list[np.ndarray] = []
+            fold_aggs: list[np.ndarray] = []
+            for name in cand_names:
+                pred_2d = apply_causal_release_zero_mask(candidate_oofs[name][f_pos], va_prices)
+                fold_masked.append(pred_2d)
+                fold_aggs.append(np.asarray(evaluator.agg_matrix @ pred_2d, dtype=np.float64))
+            masked_cands_per_fold.append(fold_masked)
+            agg_cands_per_fold.append(fold_aggs)
+        ram_tracker.sample()
+
+        # 1. OOF Blending theo thời gian nghiêm ngặt (chỉ dùng `eligible_folds(f)` trong quá khứ).
+        oof_blend_bu = np.empty((n_folds, n_series, horizon), dtype=np.float32)
+        lofo_weights: list[list[float]] = []
+        eligible_past_folds_per_fold: list[list[int]] = []
+        bu_fold_wrmsse: list[float] = []
+        bu_level_wrmsse: dict[int, dict[int, float]] = {}
+
+        for f_pos, sp in enumerate(fold_splits):
+            eligible_folds = _eligible_past_fold_positions(fold_splits, f_pos)
+            eligible_past_folds_per_fold.append(list(eligible_folds))
             if not eligible_folds:
-                scales_f = np.ones(len(cat_labels), dtype=np.float64)
-                apply_rec_f = False
+                w_fold = np.full(n_models, 1.0 / float(n_models), dtype=np.float64)
             else:
-                scales_f, bu_past_sc, rec_past_sc = _fit_cat_scales_for_weights(
-                    lofo_weights[f_pos], eligible_folds
+                w_fold, _ = optimize_wrmsse_blend_weights(
+                    agg_cands_per_fold,
+                    fold_contexts,
+                    train_fold_positions=eligible_folds,
+                    seed=derive_stable_fold_seed(seed, "E10", int(sp["fold"]), "blend"),
+                    n_random_starts=n_random_starts,
+                    max_iter=max_opt_iter,
                 )
-                apply_rec_f = bool(rec_past_sc < bu_past_sc - 1e-12)
-            lofo_cat_scales_per_fold.append(
-                {c: float(scales_f[i]) for i, c in enumerate(cat_labels)}
-            )
-            reconciliation_applied_per_fold.append(apply_rec_f)
+            lofo_weights.append([float(v) for v in w_fold])
 
-            pred_rec = oof_blend_bu[f_pos].astype(np.float64).copy()
-            for c_i, cmask in enumerate(cat_masks):
-                pred_rec[cmask, :] *= scales_f[c_i]
-            pred_rec = apply_causal_release_zero_mask(pred_rec, price_mat[:, sp["val_idx"]])
-            oof_rec[f_pos] = pred_rec.astype(np.float32)
+            pred_2d = np.zeros((n_series, horizon), dtype=np.float64)
+            for k in range(n_models):
+                if w_fold[k] != 0.0:
+                    pred_2d += w_fold[k] * masked_cands_per_fold[f_pos][k]
+            pred_2d = apply_causal_release_zero_mask(pred_2d, price_mat[:, sp["val_idx"]])
+            oof_blend_bu[f_pos] = pred_2d.astype(np.float32)
 
-            ev_rec = evaluator.evaluate_fold(
+            ev = evaluator.evaluate_fold(
                 train_sales_2d=sales_mat[:, sp["train_idx"]],
                 train_prices_2d=price_mat[:, sp["train_idx"]],
                 val_true_2d=sales_mat[:, sp["val_idx"]],
-                val_pred_2d=pred_rec,
+                val_pred_2d=pred_2d,
                 weight_window_days=weight_window_days,
             )
-            rec_fold_wrmsse.append(float(ev_rec["wrmsse"]))
-            rec_level_wrmsse[int(sp["fold"])] = ev_rec["level_wrmsse"]
+            bu_fold_wrmsse.append(float(ev["wrmsse"]))
+            bu_level_wrmsse[int(sp["fold"])] = ev["level_wrmsse"]
 
-            if apply_rec_f:
-                oof_final[f_pos] = oof_rec[f_pos]
-                final_fold_wrmsse.append(float(ev_rec["wrmsse"]))
-                final_level_wrmsse[int(sp["fold"])] = ev_rec["level_wrmsse"]
-            else:
-                oof_final[f_pos] = oof_blend_bu[f_pos]
-                final_fold_wrmsse.append(float(bu_fold_wrmsse[f_pos]))
-                final_level_wrmsse[int(sp["fold"])] = bu_level_wrmsse[int(sp["fold"])]
+        bu_mean = float(np.mean(bu_fold_wrmsse))
+        bu_std = float(np.std(bu_fold_wrmsse))
 
-        rec_mean = float(np.mean(rec_fold_wrmsse))
-        rec_used = any(reconciliation_applied_per_fold)
-        # Fit hệ số đồng thuận khớp trực tiếp với `consensus_w` (CHỈ phục vụ triển khai sau CV).
-        full_scales, _, _ = _fit_cat_scales_for_weights(consensus_w, canonical_all_pos)
-        consensus_cat_scales = {c: float(full_scales[i]) for i, c in enumerate(cat_labels)}
+        # 2. Trọng số đồng thuận trên toàn bộ 5 OOF folds (lưu phục vụ suy luận GĐ 5).
+        canonical_all_pos = canonical_all_fold_positions(fold_splits)
+        consensus_w, in_sample_blend_wrmsse = optimize_wrmsse_blend_weights(
+            agg_cands_per_fold,
+            fold_contexts,
+            train_fold_positions=canonical_all_pos,
+            seed=derive_stable_fold_seed(seed, "E10", -1, "consensus"),
+            n_random_starts=n_random_starts,
+            max_iter=max_opt_iter,
+        )
 
-    # 4. Kiểm định Cold-Start Bound (Satisficing #4) khi có `day_wm_yr_wk` và OOF E00.
-    cold_start_diag: dict[str, Any] | None = None
-    if day_wm_yr_wk is not None:
-        ref_oof = baseline_oof
-        if ref_oof is None:
-            e00_p = paths.models_dir / "oof_e00_seasonal_naive_7.npy"
-            if e00_p.is_file():
-                loaded_e00 = np.load(e00_p)
-                if loaded_e00.shape == oof_final.shape:
-                    ref_oof = loaded_e00
-        if ref_oof is not None and ref_oof.shape == oof_final.shape:
-            cold_start_diag = evaluate_cold_start_bound(
-                oof_preds=oof_final,
-                baseline_oof=ref_oof,
-                sales_mat=sales_mat,
-                price_mat=price_mat,
-                day_wm_yr_wk=day_wm_yr_wk,
-                fold_splits=fold_splits,
-            )
+        # 3. Kiểm chứng Reconciliation theo thời gian nghiêm ngặt theo từng fold:
+        # cả hệ số ngành hàng `scales_f` VÀ quyết định có áp dụng hiệu chỉnh cho fold `f` đều
+        # chỉ dựa trên `eligible_folds(f)` (không dùng trung bình toàn cục gồm fold tương lai).
+        rec_used = False
+        rec_mean = bu_mean
+        rec_fold_wrmsse = list(bu_fold_wrmsse)
+        rec_level_wrmsse = dict(bu_level_wrmsse)
+        oof_final = oof_blend_bu.copy()
+        final_fold_wrmsse = list(bu_fold_wrmsse)
+        final_level_wrmsse = dict(bu_level_wrmsse)
+        cat_labels = sorted(sales_val_df["cat_id"].astype(str).unique().tolist())
+        cat_masks = [(sales_val_df["cat_id"].astype(str).to_numpy() == c) for c in cat_labels]
+        consensus_cat_scales = {c: 1.0 for c in cat_labels}
+        lofo_cat_scales_per_fold: list[dict[str, float]] = [
+            {c: 1.0 for c in cat_labels} for _ in range(n_folds)
+        ]
+        reconciliation_applied_per_fold: list[bool] = [False] * n_folds
+
+        if check_rec and len(cat_labels) >= 1:
+            # Tính tuyến tính: S @ (mask_c * sum_k w_k P_k) == sum_k w_k * (S @ (mask_c * P_k)).
+            cand_cat_agg: list[list[list[np.ndarray]]] = []
+            for f_pos in range(n_folds):
+                fold_cands: list[list[np.ndarray]] = []
+                for k in range(n_models):
+                    p_k = masked_cands_per_fold[f_pos][k]
+                    c_parts = [
+                        np.asarray(
+                            evaluator.agg_matrix @ np.where(cmask[:, None], p_k, 0.0),
+                            dtype=np.float64,
+                        )
+                        for cmask in cat_masks
+                    ]
+                    fold_cands.append(c_parts)
+                cand_cat_agg.append(fold_cands)
+
+            def _fit_cat_scales_for_weights(
+                weights_vec: Sequence[float] | np.ndarray,
+                train_fps: Sequence[int],
+            ) -> tuple[np.ndarray, float, float]:
+                blended_parts: dict[int, list[np.ndarray]] = {}
+                for fp in train_fps:
+                    parts_fp: list[np.ndarray] = []
+                    for c_i in range(len(cat_labels)):
+                        acc = np.zeros_like(cand_cat_agg[fp][0][c_i])
+                        for k in range(n_models):
+                            wk = float(weights_vec[k])
+                            if wk != 0.0:
+                                acc += wk * cand_cat_agg[fp][k][c_i]
+                        parts_fp.append(acc)
+                    blended_parts[fp] = parts_fp
+
+                def _obj(scales: np.ndarray) -> float:
+                    tot = 0.0
+                    for fp in train_fps:
+                        agg_s = np.zeros_like(blended_parts[fp][0])
+                        for c_i in range(len(cat_labels)):
+                            agg_s += scales[c_i] * blended_parts[fp][c_i]
+                        tot += _eval_agg_pred_wrmsse(agg_s, fold_contexts[fp])
+                    return tot / float(len(train_fps))
+
+                ones = np.ones(len(cat_labels), dtype=np.float64)
+                bu_past_score = float(_obj(ones))
+                res = minimize(
+                    _obj,
+                    ones,
+                    method="L-BFGS-B",
+                    bounds=[(cal_lo, cal_hi)] * len(cat_labels),
+                )
+                best_scales = np.clip(res.x, cal_lo, cal_hi)
+                rec_past_score = float(_obj(best_scales))
+                return best_scales, bu_past_score, rec_past_score
+
+            oof_rec = oof_blend_bu.copy()
+            rec_fold_wrmsse = []
+            rec_level_wrmsse = {}
+            final_fold_wrmsse = []
+            final_level_wrmsse = {}
+            lofo_cat_scales_per_fold = []
+            reconciliation_applied_per_fold = []
+            for f_pos, sp in enumerate(fold_splits):
+                eligible_folds = eligible_past_folds_per_fold[f_pos]
+                if not eligible_folds:
+                    scales_f = np.ones(len(cat_labels), dtype=np.float64)
+                    apply_rec_f = False
+                else:
+                    scales_f, bu_past_sc, rec_past_sc = _fit_cat_scales_for_weights(
+                        lofo_weights[f_pos], eligible_folds
+                    )
+                    apply_rec_f = bool(rec_past_sc < bu_past_sc - 1e-12)
+                lofo_cat_scales_per_fold.append(
+                    {c: float(scales_f[i]) for i, c in enumerate(cat_labels)}
+                )
+                reconciliation_applied_per_fold.append(apply_rec_f)
+
+                pred_rec = oof_blend_bu[f_pos].astype(np.float64).copy()
+                for c_i, cmask in enumerate(cat_masks):
+                    pred_rec[cmask, :] *= scales_f[c_i]
+                pred_rec = apply_causal_release_zero_mask(pred_rec, price_mat[:, sp["val_idx"]])
+                oof_rec[f_pos] = pred_rec.astype(np.float32)
+
+                ev_rec = evaluator.evaluate_fold(
+                    train_sales_2d=sales_mat[:, sp["train_idx"]],
+                    train_prices_2d=price_mat[:, sp["train_idx"]],
+                    val_true_2d=sales_mat[:, sp["val_idx"]],
+                    val_pred_2d=pred_rec,
+                    weight_window_days=weight_window_days,
+                )
+                rec_fold_wrmsse.append(float(ev_rec["wrmsse"]))
+                rec_level_wrmsse[int(sp["fold"])] = ev_rec["level_wrmsse"]
+
+                if apply_rec_f:
+                    oof_final[f_pos] = oof_rec[f_pos]
+                    final_fold_wrmsse.append(float(ev_rec["wrmsse"]))
+                    final_level_wrmsse[int(sp["fold"])] = ev_rec["level_wrmsse"]
+                else:
+                    oof_final[f_pos] = oof_blend_bu[f_pos]
+                    final_fold_wrmsse.append(float(bu_fold_wrmsse[f_pos]))
+                    final_level_wrmsse[int(sp["fold"])] = bu_level_wrmsse[int(sp["fold"])]
+
+            rec_mean = float(np.mean(rec_fold_wrmsse))
+            rec_used = any(reconciliation_applied_per_fold)
+            # Fit hệ số đồng thuận khớp trực tiếp với `consensus_w` (CHỈ phục vụ triển khai sau CV).
+            full_scales, _, _ = _fit_cat_scales_for_weights(consensus_w, canonical_all_pos)
+            consensus_cat_scales = {c: float(full_scales[i]) for i, c in enumerate(cat_labels)}
+
+        # 4. Kiểm định Cold-Start Bound (Satisficing #4) khi có `day_wm_yr_wk` và OOF E00.
+        cold_start_diag: dict[str, Any] | None = None
+        if day_wm_yr_wk is not None:
+            ref_oof = baseline_oof
+            if ref_oof is None:
+                e00_p = paths.models_dir / "oof_e00_seasonal_naive_7.npy"
+                if e00_p.is_file():
+                    loaded_e00 = np.load(e00_p, allow_pickle=False)
+                    if loaded_e00.shape == oof_final.shape:
+                        ref_oof = loaded_e00
+            if ref_oof is not None and ref_oof.shape == oof_final.shape:
+                cold_start_diag = evaluate_cold_start_bound(
+                    oof_preds=oof_final,
+                    baseline_oof=ref_oof,
+                    sales_mat=sales_mat,
+                    price_mat=price_mat,
+                    day_wm_yr_wk=day_wm_yr_wk,
+                    fold_splits=fold_splits,
+                )
+    finally:
+        ram_tracker.stop()
 
     train_time_sec = float(time.perf_counter() - t_start)
+    peak_ram_mb: float | None = (
+        float(ram_tracker.peak_mb)
+        if (
+            ram_tracker.ram_status == "measured"
+            and ram_tracker.peak_mb is not None
+            and ram_tracker.peak_mb > 0.0
+        )
+        else None
+    )
     final_mean = float(np.mean(final_fold_wrmsse))
     decision: Literal["keep", "discard"] = "keep" if final_mean < best_single_wrmsse else "discard"
     delta = final_mean - best_single_wrmsse
@@ -6269,13 +8290,7 @@ def run_e10_oof_blend_and_reconciliation(
         if rec_used
         else f"Pure Bottom-Up KEPT (strict Cat-Scale Rec LOFO {rec_mean:.4f} vs BU {bu_mean:.4f})"
     )
-    cs_tag = (
-        f"; cold_start_max_ratio={cold_start_diag['max_cold_recent_ratio']:.4f}/"
-        f"{cold_start_diag['max_unseen_in_train_ratio']:.4f} "
-        f"({'PASS' if cold_start_diag['cold_start_ok'] else 'FAIL'}<=1.25x)"
-        if cold_start_diag is not None
-        else ""
-    )
+    cs_tag = _format_cold_start_note_tag(cold_start_diag, prefix="; ", suffix="")
     notes = (
         f"Strict Temporal OOF Blend (n_candidates={n_models}; {weights_str}); {rec_tag}{cs_tag}; "
         f"in_sample_wrmsse={in_sample_blend_wrmsse:.4f}; delta_vs_best_single={delta:+.4f}; "
@@ -6303,6 +8318,11 @@ def run_e10_oof_blend_and_reconciliation(
         "reference_wrmsse": float(best_single_wrmsse),
         "reference_exp_id": reference_exp_id,
         "delta_wrmsse": float(delta),
+        "runtime_status": "measured",
+        "ram_status": ram_tracker.ram_status,
+        "ram_unit": ram_tracker.ram_unit,
+        "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
         "reproducibility": get_reproducibility_metadata(seed),
     }
     if cold_start_diag is not None:
@@ -6326,7 +8346,7 @@ def run_e10_oof_blend_and_reconciliation(
         fold_wrmsse=final_fold_wrmsse,
         fold_level_wrmsse=final_level_wrmsse,
         train_time_sec=train_time_sec,
-        peak_ram_mb=float(ram_tracker.peak_mb),
+        peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
         extra_meta=extra_meta,
@@ -6804,6 +8824,8 @@ def build_l9_origin_dataset(
                 "val": (va_cat, va_num, va_y, va_w),
                 "ev1_vocab_size": len(ev1_ord),
                 "et1_vocab_size": len(et1_ord),
+                "ev1_map": dict(ev1_map),
+                "et1_map": dict(et1_map),
                 "inner_group_weights": inner_group_weights,
                 "group_weights": group_weights,
                 "inner_weight_days": inner_w_days,
@@ -7112,6 +9134,7 @@ def run_e12_l9_reconciliation(
 ) -> dict[str, Any]:
     """Chạy `E12`: LightGBM Tweedie neo gốc `origin` cấp `L9` + Reconciliation theo thời gian."""
     reference_wrmsse = _validate_reference_wrmsse(reference_wrmsse, "E12", reference_exp_id)
+    cfg = _normalize_stage4_config(cfg)
     base_f64 = np.asarray(base_oof, dtype=np.float64)
     base_audit = audit_oof_release_zero_compliance(base_f64, price_mat, fold_splits)
     if not base_audit["compliant"]:
@@ -7130,7 +9153,10 @@ def run_e12_l9_reconciliation(
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
     e11_e13_cfg = cfg.get("stage4", {}).get("e11_e13", {})
     l9_ds_cfg = dict(e11_e13_cfg.get("l9_dataset", {}))
-    l9_lgb_cfg = dict(e11_e13_cfg.get("l9_lgbm", {}))
+    l9_lgb_cfg = _validate_optional_mapping(
+        e11_e13_cfg.get("l9_lgbm"), "stage4.e11_e13.l9_lgbm"
+    )
+    e12_subsample, e12_subsample_freq = _resolve_lgb_bagging_params(l9_lgb_cfg)
     event_dist_cap = float(cfg.get("stage4", {}).get("features", {}).get("event_dist_cap", 30.0))
 
     stride = int(l9_ds_cfg.get("stride", 3))
@@ -7141,160 +9167,174 @@ def run_e12_l9_reconciliation(
     ram = PeakRamTracker(include_os_peak=False)
     t0 = time.perf_counter()
 
-    ds = build_l9_origin_dataset(
-        sales_val_df=sales_val_df,
-        calendar_df=calendar_df,
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        day_cols=day_cols,
-        fold_splits=fold_splits,
-        stride=stride,
-        min_origin=min_origin,
-        event_dist_cap=event_dist_cap,
-        weight_window_days=weight_window_days,
-    )
-    n_folds = len(ds["folds"])
-    n_g = len(ds["l9_meta"])
-    horizon = int(ds["horizon"])
-    cat_indices = list(range(len(ds["cat_cols"])))
-
-    params: dict[str, Any] = {
-        "objective": str(l9_lgb_cfg.get("objective", "tweedie")),
-        "tweedie_variance_power": float(l9_lgb_cfg.get("tweedie_variance_power", 1.1)),
-        "metric": str(l9_lgb_cfg.get("metric", "rmse")),
-        "learning_rate": float(l9_lgb_cfg.get("learning_rate", 0.05)),
-        "num_leaves": int(l9_lgb_cfg.get("num_leaves", 31)),
-        "min_child_samples": int(l9_lgb_cfg.get("min_child_samples", 40)),
-        "subsample": float(l9_lgb_cfg.get("subsample", 0.8)),
-        "subsample_freq": int(l9_lgb_cfg.get("subsample_freq", 1)),
-        "colsample_bytree": float(l9_lgb_cfg.get("colsample_bytree", 0.8)),
-        "reg_alpha": float(l9_lgb_cfg.get("reg_alpha", 0.1)),
-        "reg_lambda": float(l9_lgb_cfg.get("reg_lambda", 2.0)),
-        "deterministic": bool(l9_lgb_cfg.get("deterministic", True)),
-        "force_col_wise": bool(l9_lgb_cfg.get("force_col_wise", True)),
-        "seed": seed,
-        "verbose": -1,
-        "n_jobs": int(l9_lgb_cfg.get("n_jobs", -1)),
-    }
-    n_estimators = int(l9_lgb_cfg.get("n_estimators", 600))
-    es_rounds = int(l9_lgb_cfg.get("early_stopping_rounds", 50))
-    min_iter = min(20, n_estimators)
-
-    paths.models_dir.mkdir(parents=True, exist_ok=True)
-    raw_l9 = np.empty((n_folds, n_g, horizon), dtype=np.float32)
-    best_iters: list[int] = []
-    fold_times: list[float] = []
-    model_files: list[str] = []
-    ram.sample()
-
-    for f_pos, fd in enumerate(ds["folds"]):
-        tf = time.perf_counter()
-        tr_cat, tr_num, tr_y, tr_w = fd["train"]
-        iv_cat, iv_num, iv_y, iv_w = fd["inner_val"]
-        ft_cat, ft_num, ft_y, ft_w = fd["full_train"]
-        va_cat, va_num, _, _ = fd["val"]
-
-        X_tr = np.hstack([tr_cat.astype(np.float32), tr_num])
-        X_iv = np.hstack([iv_cat.astype(np.float32), iv_num])
-        X_ft = np.hstack([ft_cat.astype(np.float32), ft_num])
-        X_va = np.hstack([va_cat.astype(np.float32), va_num])
-
-        dtr = lgb.Dataset(X_tr, label=tr_y, weight=tr_w, categorical_feature=cat_indices)
-        div = lgb.Dataset(
-            X_iv, label=iv_y, weight=iv_w, categorical_feature=cat_indices, reference=dtr
-        )
-        m_es = lgb.train(
-            params,
-            dtr,
-            num_boost_round=n_estimators,
-            valid_sets=[div],
-            callbacks=[lgb.early_stopping(es_rounds, verbose=False)],
-        )
-        raw_bi = int(m_es.best_iteration) if m_es.best_iteration > 0 else n_estimators
-        bi = max(min_iter, raw_bi)
-        best_iters.append(bi)
-
-        dft = lgb.Dataset(X_ft, label=ft_y, weight=ft_w, categorical_feature=cat_indices)
-        model = lgb.train(params, dft, num_boost_round=bi)
-        pred = np.clip(model.predict(X_va), 0.0, None).reshape(horizon, n_g).T
-        raw_l9[f_pos] = pred.astype(np.float32)
-
-        if save_models:
-            mf = paths.models_dir / f"e12_l9_lgbm_fold_{fd['fold']}.txt"
-            model.save_model(str(mf), num_iteration=bi)
-            mf.write_bytes(mf.read_bytes().replace(b"\r\n", b"\n"))
-            model_files.append(str(mf))
-
-        fold_times.append(round(time.perf_counter() - tf, 2))
-        ram.sample()
-
-    raw_oof_path = paths.models_dir / "oof_e12_l9_raw.npy"
-    np.save(raw_oof_path, raw_l9)
-
-    base_l9 = np.stack(
-        [
-            np.vstack([base_f64[f, ds["group_codes"] == g].sum(axis=0) for g in range(n_g)])
-            for f in range(n_folds)
-        ]
-    )
-    e08_l9_scores = score_l9_wrmsse(base_l9, ds["sales_l9"], ds)
-    e12_l9_scores = score_l9_wrmsse(raw_l9.astype(np.float64), ds["sales_l9"], ds)
-
-    rec_oof, lams = nested_lofo_l9_reconcile(
-        base_f64,
-        raw_l9.astype(np.float64),
-        ds["group_codes"],
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        evaluator=evaluator,
-        fold_splits=fold_splits,
-        clip_bounds=clip_bounds,
-        weight_window_days=weight_window_days,
-    )
-
-    fold_wrmsse: list[float] = []
-    fold_level_wrmsse: dict[int, dict[int, float]] = {}
-    for f_pos, sp in enumerate(fold_splits):
-        ev = evaluator.evaluate_fold(
-            train_sales_2d=sales_mat[:, sp["train_idx"]],
-            train_prices_2d=price_mat[:, sp["train_idx"]],
-            val_true_2d=sales_mat[:, sp["val_idx"]],
-            val_pred_2d=rec_oof[f_pos],
+    try:
+        ds = build_l9_origin_dataset(
+            sales_val_df=sales_val_df,
+            calendar_df=calendar_df,
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            day_cols=day_cols,
+            fold_splits=fold_splits,
+            stride=stride,
+            min_origin=min_origin,
+            event_dist_cap=event_dist_cap,
             weight_window_days=weight_window_days,
         )
-        fold_wrmsse.append(float(ev["wrmsse"]))
-        fold_level_wrmsse[int(sp["fold"])] = ev["level_wrmsse"]
+        n_folds = len(ds["folds"])
+        n_g = len(ds["l9_meta"])
+        horizon = int(ds["horizon"])
+        cat_indices = list(range(len(ds["cat_cols"])))
 
-    cold_start_diag: dict[str, Any] | None = None
-    if day_wm_yr_wk is not None:
-        ref_oof = baseline_oof
-        if ref_oof is None:
-            e00_p = paths.models_dir / "oof_e00_seasonal_naive_7.npy"
-            if e00_p.is_file():
-                loaded_e00 = np.load(e00_p)
-                if loaded_e00.shape == rec_oof.shape:
-                    ref_oof = loaded_e00
-        if ref_oof is not None and ref_oof.shape == rec_oof.shape:
-            cold_start_diag = evaluate_cold_start_bound(
-                oof_preds=rec_oof,
-                baseline_oof=ref_oof,
-                sales_mat=sales_mat,
-                price_mat=price_mat,
-                day_wm_yr_wk=day_wm_yr_wk,
-                fold_splits=fold_splits,
+        params: dict[str, Any] = {
+            "objective": str(l9_lgb_cfg.get("objective", "tweedie")),
+            "tweedie_variance_power": float(l9_lgb_cfg.get("tweedie_variance_power", 1.1)),
+            "metric": str(l9_lgb_cfg.get("metric", "rmse")),
+            "learning_rate": float(l9_lgb_cfg.get("learning_rate", 0.05)),
+            "num_leaves": int(l9_lgb_cfg.get("num_leaves", 31)),
+            "min_child_samples": int(l9_lgb_cfg.get("min_child_samples", 40)),
+            "subsample": e12_subsample,
+            "subsample_freq": e12_subsample_freq,
+            "colsample_bytree": float(l9_lgb_cfg.get("colsample_bytree", 0.8)),
+            "reg_alpha": float(l9_lgb_cfg.get("reg_alpha", 0.1)),
+            "reg_lambda": float(l9_lgb_cfg.get("reg_lambda", 2.0)),
+            "deterministic": bool(l9_lgb_cfg.get("deterministic", True)),
+            "force_col_wise": bool(l9_lgb_cfg.get("force_col_wise", True)),
+            "seed": seed,
+            "verbose": -1,
+            "n_jobs": int(l9_lgb_cfg.get("n_jobs", -1)),
+        }
+        n_estimators = int(l9_lgb_cfg.get("n_estimators", 600))
+        es_rounds = int(l9_lgb_cfg.get("early_stopping_rounds", 50))
+        min_iter = min(20, n_estimators)
+
+        paths.models_dir.mkdir(parents=True, exist_ok=True)
+        raw_l9 = np.empty((n_folds, n_g, horizon), dtype=np.float32)
+        best_iters: list[int] = []
+        fold_times: list[float] = []
+        model_files: list[str] = []
+        ram.sample()
+
+        for f_pos, fd in enumerate(ds["folds"]):
+            tf = time.perf_counter()
+            tr_cat, tr_num, tr_y, tr_w = fd["train"]
+            iv_cat, iv_num, iv_y, iv_w = fd["inner_val"]
+            ft_cat, ft_num, ft_y, ft_w = fd["full_train"]
+            va_cat, va_num, _, _ = fd["val"]
+
+            X_tr = np.hstack([tr_cat.astype(np.float32), tr_num])
+            X_iv = np.hstack([iv_cat.astype(np.float32), iv_num])
+            X_ft = np.hstack([ft_cat.astype(np.float32), ft_num])
+            X_va = np.hstack([va_cat.astype(np.float32), va_num])
+
+            dtr = lgb.Dataset(X_tr, label=tr_y, weight=tr_w, categorical_feature=cat_indices)
+            div = lgb.Dataset(
+                X_iv, label=iv_y, weight=iv_w, categorical_feature=cat_indices, reference=dtr
             )
+            m_es = lgb.train(
+                params,
+                dtr,
+                num_boost_round=n_estimators,
+                valid_sets=[div],
+                callbacks=[lgb.early_stopping(es_rounds, verbose=False)],
+            )
+            raw_bi = int(m_es.best_iteration) if m_es.best_iteration > 0 else n_estimators
+            bi = max(min_iter, raw_bi)
+            best_iters.append(bi)
+
+            dft = lgb.Dataset(X_ft, label=ft_y, weight=ft_w, categorical_feature=cat_indices)
+            model = lgb.train(params, dft, num_boost_round=bi)
+            pred = np.clip(model.predict(X_va), 0.0, None).reshape(horizon, n_g).T
+            raw_l9[f_pos] = pred.astype(np.float32)
+
+            if save_models:
+                mf = paths.models_dir / f"e12_l9_lgbm_fold_{fd['fold']}.txt"
+
+                def _save_e12_model(tmp_p: Path, _m: Any = model, _bi: int = bi) -> None:
+                    _m.save_model(str(tmp_p), num_iteration=_bi)
+                    tmp_p.write_bytes(tmp_p.read_bytes().replace(b"\r\n", b"\n"))
+
+                _atomic_save_model_file(mf, _save_e12_model)
+                model_files.append(str(mf))
+
+            fold_times.append(round(time.perf_counter() - tf, 2))
+            ram.sample()
+
+        ok_raw_l9, reason_raw_l9 = validate_oof_array(raw_l9, require_non_negative=True)
+        if not ok_raw_l9:
+            raise ValueError(f"[E12] Invalid raw L9 OOF predictions before saving: {reason_raw_l9}")
+
+        raw_oof_path = paths.models_dir / "oof_e12_l9_raw.npy"
+        _atomic_save_npy(raw_oof_path, raw_l9)
+
+        base_l9 = np.stack(
+            [
+                np.vstack([base_f64[f, ds["group_codes"] == g].sum(axis=0) for g in range(n_g)])
+                for f in range(n_folds)
+            ]
+        )
+        e08_l9_scores = score_l9_wrmsse(base_l9, ds["sales_l9"], ds)
+        e12_l9_scores = score_l9_wrmsse(raw_l9.astype(np.float64), ds["sales_l9"], ds)
+
+        rec_oof, lams = nested_lofo_l9_reconcile(
+            base_f64,
+            raw_l9.astype(np.float64),
+            ds["group_codes"],
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            evaluator=evaluator,
+            fold_splits=fold_splits,
+            clip_bounds=clip_bounds,
+            weight_window_days=weight_window_days,
+        )
+
+        fold_wrmsse: list[float] = []
+        fold_level_wrmsse: dict[int, dict[int, float]] = {}
+        for f_pos, sp in enumerate(fold_splits):
+            ev = evaluator.evaluate_fold(
+                train_sales_2d=sales_mat[:, sp["train_idx"]],
+                train_prices_2d=price_mat[:, sp["train_idx"]],
+                val_true_2d=sales_mat[:, sp["val_idx"]],
+                val_pred_2d=rec_oof[f_pos],
+                weight_window_days=weight_window_days,
+            )
+            fold_wrmsse.append(float(ev["wrmsse"]))
+            fold_level_wrmsse[int(sp["fold"])] = ev["level_wrmsse"]
+
+        cold_start_diag: dict[str, Any] | None = None
+        if day_wm_yr_wk is not None:
+            ref_oof = baseline_oof
+            if ref_oof is None:
+                e00_p = paths.models_dir / "oof_e00_seasonal_naive_7.npy"
+                if e00_p.is_file():
+                    loaded_e00 = np.load(e00_p, allow_pickle=False)
+                    if loaded_e00.shape == rec_oof.shape:
+                        ref_oof = loaded_e00
+            if ref_oof is not None and ref_oof.shape == rec_oof.shape:
+                cold_start_diag = evaluate_cold_start_bound(
+                    oof_preds=rec_oof,
+                    baseline_oof=ref_oof,
+                    sales_mat=sales_mat,
+                    price_mat=price_mat,
+                    day_wm_yr_wk=day_wm_yr_wk,
+                    fold_splits=fold_splits,
+                )
+    finally:
+        ram.stop()
 
     train_time_sec = float(time.perf_counter() - t0)
+    peak_ram_mb: float | None = (
+        float(ram.peak_mb)
+        if (
+            ram.ram_status == "measured"
+            and ram.peak_mb is not None
+            and ram.peak_mb > 0.0
+        )
+        else None
+    )
     val_mean = float(np.mean(fold_wrmsse))
     decision: Literal["keep", "discard"] = "keep" if val_mean < reference_wrmsse else "discard"
     delta = val_mean - reference_wrmsse
-    cs_tag = (
-        f"; cold_start_max_ratio={cold_start_diag['max_cold_recent_ratio']:.4f}/"
-        f"{cold_start_diag['max_unseen_in_train_ratio']:.4f} "
-        f"({'PASS' if cold_start_diag['cold_start_ok'] else 'FAIL'}<=1.25x)"
-        if cold_start_diag is not None
-        else ""
-    )
+    cs_tag = _format_cold_start_note_tag(cold_start_diag, prefix="; ", suffix="")
     notes = (
         f"L9 LightGBM Tweedie (raw L9 WRMSSE={e12_l9_scores.mean():.4f} vs "
         f"E08-sum={e08_l9_scores.mean():.4f}); Nested LOFO lambdas={lams}; "
@@ -7317,6 +9357,11 @@ def run_e12_l9_reconciliation(
         "reference_wrmsse": float(reference_wrmsse),
         "reference_exp_id": reference_exp_id,
         "delta_wrmsse": float(delta),
+        "runtime_status": "measured",
+        "ram_status": ram.ram_status,
+        "ram_unit": ram.ram_unit,
+        "ram_measurement_scope": ram.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
         "reproducibility": get_reproducibility_metadata(seed),
     }
     if cold_start_diag is not None:
@@ -7338,7 +9383,7 @@ def run_e12_l9_reconciliation(
         fold_wrmsse=fold_wrmsse,
         fold_level_wrmsse=fold_level_wrmsse,
         train_time_sec=train_time_sec,
-        peak_ram_mb=float(ram.peak_mb),
+        peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
         extra_meta=extra_meta,
@@ -7354,7 +9399,307 @@ def run_e12_l9_reconciliation(
         ensemble_selection_version=ENSEMBLE_SELECTION_VERSION,
         l9_weight_window_version=L9_WEIGHT_WINDOW_VERSION,
         context_fingerprints=context_fingerprints,
+        save_models=bool(save_models),
     )
+
+
+def _build_m5_l9_mlp_class(nn_mod: Any) -> type[Any]:
+    """Tạo lớp `_M5L9EntityEmbeddingMLP` cấp module để nạp độc lập không cần `ds`."""
+
+    class _ResidualMLPBlock(nn_mod.Module):
+        def __init__(self, dim: int, dropout: float = 0.1) -> None:
+            super().__init__()
+            self.net = nn_mod.Sequential(
+                nn_mod.LayerNorm(dim),
+                nn_mod.SiLU(),
+                nn_mod.Linear(dim, dim),
+                nn_mod.Dropout(dropout),
+                nn_mod.LayerNorm(dim),
+                nn_mod.SiLU(),
+                nn_mod.Linear(dim, dim),
+                nn_mod.Dropout(dropout),
+            )
+
+        def forward(self, x: Any) -> Any:
+            return x + self.net(x)
+
+    class _M5L9EntityEmbeddingMLP(nn_mod.Module):
+        def __init__(
+            self,
+            emb_specs: list[tuple[int, int]],
+            n_num_features: int,
+            hidden_dim: int = 128,
+            dropout: float = 0.1,
+        ) -> None:
+            super().__init__()
+            self.embeddings = nn_mod.ModuleList([nn_mod.Embedding(n, d) for n, d in emb_specs])
+            in_dim = sum(d for _, d in emb_specs) + int(n_num_features)
+            self.input_proj = nn_mod.Sequential(
+                nn_mod.Linear(in_dim, hidden_dim),
+                nn_mod.LayerNorm(hidden_dim),
+                nn_mod.SiLU(),
+                nn_mod.Dropout(dropout),
+            )
+            self.block1 = _ResidualMLPBlock(hidden_dim, dropout=dropout)
+            self.block2 = _ResidualMLPBlock(hidden_dim, dropout=dropout)
+            self.head = nn_mod.Sequential(
+                nn_mod.Linear(hidden_dim, hidden_dim // 2),
+                nn_mod.LayerNorm(hidden_dim // 2),
+                nn_mod.SiLU(),
+                nn_mod.Linear(hidden_dim // 2, 1),
+            )
+
+        def forward_log_mu(
+            self,
+            x_cat: Any,
+            x_num: Any,
+            log_anchor: Any,
+        ) -> Any:
+            import torch
+
+            emb_list = [
+                emb(x_cat[:, i].clamp(0, emb.num_embeddings - 1))
+                for i, emb in enumerate(self.embeddings)
+            ]
+            x = torch.cat(emb_list + [x_num], dim=1)
+            h = self.input_proj(x)
+            h = self.block1(h)
+            h = self.block2(h)
+            delta = self.head(h).squeeze(-1)
+            return (log_anchor + delta).clamp(-10.0, 12.0)
+
+        def forward(
+            self,
+            x_cat: Any,
+            x_num: Any,
+            log_anchor: Any,
+        ) -> Any:
+            import torch
+
+            return torch.exp(self.forward_log_mu(x_cat, x_num, log_anchor))
+
+    return _M5L9EntityEmbeddingMLP
+
+
+def load_e13_raw_l9_checkpoint(
+    ckpt_path: Path | str,
+    *,
+    map_location: str = "cpu",
+) -> dict[str, Any]:
+    """Nạp độc lập checkpoint `.pt` của mô hình E13 raw L9 không cần dựng lại `ds`."""
+    try:
+        import torch
+        import torch.nn as nn
+    except ImportError as exc:
+        raise ImportError(
+            "PyTorch ('torch') is required to load E13 checkpoints. "
+            'Install optional deep learning dependencies with: pip install -e ".[dl]"'
+        ) from exc
+
+    resolved_ckpt = Path(ckpt_path)
+    if not resolved_ckpt.is_file():
+        raise FileNotFoundError(f"E13 checkpoint not found: {resolved_ckpt}")
+
+    # Explicit weights_only=False is required because E13 checkpoints store NumPy float32
+    # scaler arrays (`scaler_medians`, `scaler_mean`, `scaler_std`) alongside state_dict.
+    ckpt = torch.load(resolved_ckpt, map_location=map_location, weights_only=False)
+    if not isinstance(ckpt, Mapping):
+        raise ValueError(f"Invalid E13 checkpoint format at {resolved_ckpt}: expected Mapping.")
+
+    raw_sd = ckpt.get("model_state_dict")
+    if raw_sd is None:
+        raw_sd = ckpt.get("state_dict")
+    if not isinstance(raw_sd, Mapping) or not raw_sd:
+        raise ValueError(
+            f"E13 checkpoint at {resolved_ckpt} missing 'model_state_dict'/'state_dict'."
+        )
+    state_dict = dict(raw_sd)
+
+    emb_specs_raw = ckpt.get("emb_specs")
+    if emb_specs_raw is not None:
+        emb_specs = [(int(n), int(d)) for n, d in emb_specs_raw]
+    else:
+        emb_indices: list[tuple[int, int, int]] = []
+        for k, v in state_dict.items():
+            m = re.match(r"^embeddings\.(\d+)\.weight$", str(k))
+            if m and hasattr(v, "shape") and len(v.shape) == 2:
+                emb_indices.append((int(m.group(1)), int(v.shape[0]), int(v.shape[1])))
+        if not emb_indices:
+            raise ValueError(
+                f"E13 checkpoint at {resolved_ckpt} missing 'emb_specs' and embedding weights."
+            )
+        emb_indices.sort(key=lambda item: item[0])
+        emb_specs = [(n, d) for _, n, d in emb_indices]
+
+    in_proj_w = state_dict.get("input_proj.0.weight")
+    if ckpt.get("hidden_dim") is not None:
+        hidden_dim = int(ckpt["hidden_dim"])
+    elif in_proj_w is not None and hasattr(in_proj_w, "shape") and len(in_proj_w.shape) == 2:
+        hidden_dim = int(in_proj_w.shape[0])
+    else:
+        raise ValueError(
+            f"E13 checkpoint at {resolved_ckpt} missing 'hidden_dim' and 'input_proj.0.weight'."
+        )
+
+    emb_total_dim = sum(d for _, d in emb_specs)
+    if ckpt.get("n_num_features") is not None:
+        n_num_features = int(ckpt["n_num_features"])
+    elif in_proj_w is not None and hasattr(in_proj_w, "shape") and len(in_proj_w.shape) == 2:
+        n_num_features = int(in_proj_w.shape[1]) - emb_total_dim
+    else:
+        raise ValueError(
+            f"E13 checkpoint at {resolved_ckpt} missing 'n_num_features' and 'input_proj.0.weight'."
+        )
+    if n_num_features <= 0:
+        raise ValueError(
+            f"Invalid inferred n_num_features={n_num_features} in {resolved_ckpt}."
+        )
+
+    scaler_obj = ckpt.get("scaler")
+    if isinstance(scaler_obj, Mapping):
+        raw_med = scaler_obj.get("medians", ckpt.get("scaler_medians"))
+        raw_mean = scaler_obj.get("mean", ckpt.get("scaler_mean"))
+        raw_std = scaler_obj.get("std", ckpt.get("scaler_std"))
+    else:
+        raw_med = ckpt.get("scaler_medians")
+        raw_mean = ckpt.get("scaler_mean")
+        raw_std = ckpt.get("scaler_std")
+    if raw_med is None or raw_mean is None or raw_std is None:
+        raise ValueError(
+            f"E13 checkpoint at {resolved_ckpt} missing scaler arrays "
+            "(scaler_medians, scaler_mean, scaler_std)."
+        )
+    medians = np.asarray(raw_med, dtype=np.float32)
+    mean = np.asarray(raw_mean, dtype=np.float32)
+    std = np.asarray(raw_std, dtype=np.float32)
+    for arr_name, arr_v in (("medians", medians), ("mean", mean), ("std", std)):
+        if arr_v.shape != (n_num_features,) or not np.isfinite(arr_v).all():
+            raise ValueError(
+                f"Invalid scaler {arr_name} in {resolved_ckpt}: shape={arr_v.shape}, "
+                f"expected ({n_num_features},)"
+            )
+    if np.any(std <= 0.0):
+        raise ValueError(f"Invalid non-positive scaler std in {resolved_ckpt}")
+
+    num_cols = list(ckpt.get("num_cols") or L9_CONTINUOUS_COLS)
+    cat_cols = list(ckpt.get("cat_cols") or L9_CATEGORICAL_COLS)
+    if len(num_cols) != n_num_features:
+        raise ValueError(
+            f"num_cols length ({len(num_cols)}) != "
+            f"n_num_features ({n_num_features}) in {resolved_ckpt}"
+        )
+    log_anchor_col = str(ckpt.get("log_anchor_col") or "origin_roll_mean_28")
+    if log_anchor_col not in num_cols:
+        raise ValueError(
+            f"log_anchor_col={log_anchor_col!r} not found in num_cols in {resolved_ckpt}"
+        )
+    dropout = float(ckpt.get("dropout", 0.1))
+
+    mlp_cls = _build_m5_l9_mlp_class(nn)
+    model = mlp_cls(
+        emb_specs=emb_specs,
+        n_num_features=n_num_features,
+        hidden_dim=hidden_dim,
+        dropout=dropout,
+    ).to(map_location)
+    model.load_state_dict({k: v.to(map_location) for k, v in state_dict.items()}, strict=True)
+    model.eval()
+
+    return {
+        "model": model,
+        "scaler": (medians, mean, std),
+        "emb_specs": emb_specs,
+        "hidden_dim": hidden_dim,
+        "dropout": dropout,
+        "n_num_features": n_num_features,
+        "num_cols": num_cols,
+        "cat_cols": cat_cols,
+        "log_anchor_col": log_anchor_col,
+        "horizon": (int(ckpt["horizon"]) if ckpt.get("horizon") is not None else None),
+        "l9_meta_records": ckpt.get("l9_meta_records"),
+        "ev1_map": ckpt.get("ev1_map"),
+        "et1_map": ckpt.get("et1_map"),
+        "checkpoint": dict(ckpt),
+    }
+
+
+def predict_e13_raw_l9_from_checkpoint(
+    ckpt_path: Path | str,
+    val_cat: np.ndarray,
+    val_num_raw: np.ndarray,
+    *,
+    n_groups: int | None = None,
+    horizon: int | None = None,
+    map_location: str = "cpu",
+) -> np.ndarray:
+    """Dự báo độc lập `raw L9` shape `(n_groups, horizon)` từ `.pt` checkpoint của E13."""
+    import torch
+
+    loaded = load_e13_raw_l9_checkpoint(ckpt_path, map_location=map_location)
+    model = loaded["model"]
+    medians, mean, std = loaded["scaler"]
+    emb_specs = loaded["emb_specs"]
+    num_cols = loaded["num_cols"]
+    log_anchor_col = loaded["log_anchor_col"]
+    n_num_features = int(loaded["n_num_features"])
+
+    x_cat_arr = np.asarray(val_cat, dtype=np.int64)
+    x_num_arr = np.asarray(val_num_raw, dtype=np.float32)
+    if x_cat_arr.ndim != 2 or x_num_arr.ndim != 2:
+        raise ValueError(
+            f"val_cat and val_num_raw must be 2D; got {x_cat_arr.shape} and {x_num_arr.shape}"
+        )
+    if x_cat_arr.shape[0] != x_num_arr.shape[0]:
+        raise ValueError(
+            f"Row count mismatch: val_cat={x_cat_arr.shape[0]} vs val_num_raw={x_num_arr.shape[0]}"
+        )
+    if x_cat_arr.shape[1] != len(emb_specs):
+        raise ValueError(
+            f"val_cat column count ({x_cat_arr.shape[1]}) != len(emb_specs) ({len(emb_specs)})"
+        )
+    if x_num_arr.shape[1] != n_num_features:
+        raise ValueError(
+            f"val_num_raw column count ({x_num_arr.shape[1]}) != n_num_features ({n_num_features})"
+        )
+
+    anchor_idx = num_cols.index(log_anchor_col)
+    log_anchor = np.log(np.maximum(x_num_arr[:, anchor_idx].astype(np.float32), 0.0) + 1e-3)
+    num_sc = apply_l9_fold_scaler(x_num_arr, medians, mean, std)
+
+    device_t = next(model.parameters()).device
+    cat_t = torch.from_numpy(x_cat_arr).to(device_t)
+    num_t = torch.from_numpy(num_sc).to(device_t)
+    anc_t = torch.from_numpy(log_anchor.astype(np.float32)).to(device_t)
+
+    model.eval()
+    with torch.no_grad():
+        pred_flat = model(cat_t, num_t, anc_t).detach().cpu().numpy()
+
+    l9_recs = loaded.get("l9_meta_records")
+    eff_n_g = (
+        int(n_groups)
+        if n_groups is not None
+        else (
+            len(l9_recs)
+            if isinstance(l9_recs, Sequence) and len(l9_recs) > 0
+            else int(emb_specs[0][0])
+        )
+    )
+    eff_horizon = (
+        int(horizon)
+        if horizon is not None
+        else (
+            int(loaded["horizon"])
+            if loaded.get("horizon") is not None
+            else int(pred_flat.shape[0] // max(1, eff_n_g))
+        )
+    )
+    if pred_flat.shape[0] != eff_n_g * eff_horizon:
+        raise ValueError(
+            f"Prediction count ({pred_flat.shape[0]}) != "
+            f"n_groups * horizon ({eff_n_g} * {eff_horizon})"
+        )
+    return np.clip(pred_flat, 0.0, None).reshape(eff_horizon, eff_n_g).T.astype(np.float32)
 
 
 def run_e13_mlp_l9_reconciliation(
@@ -7379,6 +9724,7 @@ def run_e13_mlp_l9_reconciliation(
 ) -> dict[str, Any]:
     """Chạy `E13`: PyTorch Residual MLP + Entity Embeddings `L9` + Reconciliation theo thời gian."""
     reference_wrmsse = _validate_reference_wrmsse(reference_wrmsse, "E13", reference_exp_id)
+    cfg = _normalize_stage4_config(cfg)
     try:
         import torch
         import torch.nn as nn
@@ -7420,73 +9766,7 @@ def run_e13_mlp_l9_reconciliation(
         loss_i = torch.exp((2.0 - p) * lm) / (2.0 - p) - y * torch.exp((1.0 - p) * lm) / (1.0 - p)
         return torch.sum(w * loss_i) / torch.clamp(torch.sum(w), min=1e-9)
 
-    class _ResidualMLPBlock(nn.Module):
-        def __init__(self, dim: int, dropout: float = 0.1) -> None:
-            super().__init__()
-            self.net = nn.Sequential(
-                nn.LayerNorm(dim),
-                nn.SiLU(),
-                nn.Linear(dim, dim),
-                nn.Dropout(dropout),
-                nn.LayerNorm(dim),
-                nn.SiLU(),
-                nn.Linear(dim, dim),
-                nn.Dropout(dropout),
-            )
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return x + self.net(x)
-
-    class _M5L9EntityEmbeddingMLP(nn.Module):
-        def __init__(
-            self,
-            emb_specs: list[tuple[int, int]],
-            n_num_features: int,
-            hidden_dim: int = 128,
-            dropout: float = 0.1,
-        ) -> None:
-            super().__init__()
-            self.embeddings = nn.ModuleList([nn.Embedding(n, d) for n, d in emb_specs])
-            in_dim = sum(d for _, d in emb_specs) + int(n_num_features)
-            self.input_proj = nn.Sequential(
-                nn.Linear(in_dim, hidden_dim),
-                nn.LayerNorm(hidden_dim),
-                nn.SiLU(),
-                nn.Dropout(dropout),
-            )
-            self.block1 = _ResidualMLPBlock(hidden_dim, dropout=dropout)
-            self.block2 = _ResidualMLPBlock(hidden_dim, dropout=dropout)
-            self.head = nn.Sequential(
-                nn.Linear(hidden_dim, hidden_dim // 2),
-                nn.LayerNorm(hidden_dim // 2),
-                nn.SiLU(),
-                nn.Linear(hidden_dim // 2, 1),
-            )
-
-        def forward_log_mu(
-            self,
-            x_cat: torch.Tensor,
-            x_num: torch.Tensor,
-            log_anchor: torch.Tensor,
-        ) -> torch.Tensor:
-            emb_list = [
-                emb(x_cat[:, i].clamp(0, emb.num_embeddings - 1))
-                for i, emb in enumerate(self.embeddings)
-            ]
-            x = torch.cat(emb_list + [x_num], dim=1)
-            h = self.input_proj(x)
-            h = self.block1(h)
-            h = self.block2(h)
-            delta = self.head(h).squeeze(-1)
-            return (log_anchor + delta).clamp(-10.0, 12.0)
-
-        def forward(
-            self,
-            x_cat: torch.Tensor,
-            x_num: torch.Tensor,
-            log_anchor: torch.Tensor,
-        ) -> torch.Tensor:
-            return torch.exp(self.forward_log_mu(x_cat, x_num, log_anchor))
+    _M5L9EntityEmbeddingMLP = _build_m5_l9_mlp_class(nn)
 
     def _make_tensors(
         cat_arr: np.ndarray,
@@ -7601,202 +9881,235 @@ def run_e13_mlp_l9_reconciliation(
     ram = PeakRamTracker(include_os_peak=False)
     t0 = time.perf_counter()
 
-    ds = build_l9_origin_dataset(
-        sales_val_df=sales_val_df,
-        calendar_df=calendar_df,
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        day_cols=day_cols,
-        fold_splits=fold_splits,
-        stride=stride,
-        min_origin=min_origin,
-        event_dist_cap=event_dist_cap,
-        weight_window_days=weight_window_days,
-    )
-    l9_meta = ds["l9_meta"]
-    n_folds = len(ds["folds"])
-    n_g = len(l9_meta)
-    n_num = len(ds["num_cols"])
-    horizon = int(ds["horizon"])
-
-    def _build_emb_specs(ev1_vocab_size: int, et1_vocab_size: int) -> list[tuple[int, int]]:
-        return [
-            (max(2, int(n_g)), 8),
-            (max(2, int(l9_meta["store_id"].nunique())), 4),
-            (max(2, int(l9_meta["dept_id"].nunique())), 4),
-            (max(2, int(l9_meta["cat_id"].nunique())), 2),
-            (max(2, int(l9_meta["state_id"].nunique())), 2),
-            (7, 3),
-            (12, 4),
-            (max(2, int(ev1_vocab_size)), 6),
-            (max(2, int(et1_vocab_size)), 3),
-        ]
-
-    paths.models_dir.mkdir(parents=True, exist_ok=True)
-    raw_l9 = np.empty((n_folds, n_g, horizon), dtype=np.float32)
-    best_epochs: list[int] = []
-    fold_times: list[float] = []
-    model_files: list[str] = []
-    param_count = 0
-    ram.sample()
-
-    for f_pos, fd in enumerate(ds["folds"]):
-        tf = time.perf_counter()
-        fold_id = int(fd["fold"])
-        _seed_torch(derive_stable_fold_seed(seed, "E13", fold_id, "inner_es"))
-        tr_cat, tr_num, tr_y, tr_w = fd["train"]
-        iv_cat, iv_num, iv_y, iv_w = fd["inner_val"]
-        ft_cat, ft_num, ft_y, ft_w = fd["full_train"]
-        va_cat, va_num, va_y, va_w = fd["val"]
-        emb_specs = _build_emb_specs(fd["ev1_vocab_size"], fd["et1_vocab_size"])
-
-        in_scaler = fit_l9_fold_scaler(tr_num)
-        tr_t = _make_tensors(tr_cat, tr_num, tr_y, tr_w, in_scaler, device)
-        iv_t = _make_tensors(iv_cat, iv_num, iv_y, iv_w, in_scaler, device)
-        model_es = _M5L9EntityEmbeddingMLP(
-            emb_specs=emb_specs,
-            n_num_features=n_num,
-            hidden_dim=hidden_dim,
-            dropout=dropout,
-        ).to(device)
-        if param_count == 0:
-            param_count = int(sum(p.numel() for p in model_es.parameters()))
-        be, _ = _train_single_run(
-            model_es,
-            tr_t,
-            max_epochs,
-            batch_size,
-            lr,
-            weight_decay,
-            device,
-            val_tensors=iv_t,
-            patience=patience,
-            p=tweedie_p,
+    try:
+        ds = build_l9_origin_dataset(
+            sales_val_df=sales_val_df,
+            calendar_df=calendar_df,
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            day_cols=day_cols,
+            fold_splits=fold_splits,
+            stride=stride,
+            min_origin=min_origin,
+            event_dist_cap=event_dist_cap,
+            weight_window_days=weight_window_days,
         )
-        best_epochs.append(be)
+        l9_meta = ds["l9_meta"]
+        n_folds = len(ds["folds"])
+        n_g = len(l9_meta)
+        n_num = len(ds["num_cols"])
+        horizon = int(ds["horizon"])
 
-        _seed_torch(derive_stable_fold_seed(seed, "E13", fold_id, "full_refit"))
-        ft_scaler = fit_l9_fold_scaler(ft_num)
-        ft_t = _make_tensors(ft_cat, ft_num, ft_y, ft_w, ft_scaler, device)
-        va_t = _make_tensors(va_cat, va_num, va_y, va_w, ft_scaler, device)
-        model = _M5L9EntityEmbeddingMLP(
-            emb_specs=emb_specs,
-            n_num_features=n_num,
-            hidden_dim=hidden_dim,
-            dropout=dropout,
-        ).to(device)
-        _, state = _train_single_run(
-            model,
-            ft_t,
-            be,
-            batch_size,
-            lr,
-            weight_decay,
-            device,
-            val_tensors=None,
-            patience=patience,
-            p=tweedie_p,
-        )
-        model.load_state_dict({k: v.to(device) for k, v in state.items()})
-        model.eval()
-        with torch.no_grad():
-            pred_flat = model(va_t[0], va_t[1], va_t[2]).detach().cpu().numpy()
-        raw_l9[f_pos] = np.clip(pred_flat, 0.0, None).reshape(horizon, n_g).T.astype(np.float32)
+        def _build_emb_specs(ev1_vocab_size: int, et1_vocab_size: int) -> list[tuple[int, int]]:
+            return [
+                (max(2, int(n_g)), 8),
+                (max(2, int(l9_meta["store_id"].nunique())), 4),
+                (max(2, int(l9_meta["dept_id"].nunique())), 4),
+                (max(2, int(l9_meta["cat_id"].nunique())), 2),
+                (max(2, int(l9_meta["state_id"].nunique())), 2),
+                (7, 3),
+                (12, 4),
+                (max(2, int(ev1_vocab_size)), 6),
+                (max(2, int(et1_vocab_size)), 3),
+            ]
 
-        if save_models:
-            mf = paths.models_dir / f"e13_mlp_l9_fold_{fd['fold']}.pt"
-            torch.save(
-                {
+        paths.models_dir.mkdir(parents=True, exist_ok=True)
+        raw_l9 = np.empty((n_folds, n_g, horizon), dtype=np.float32)
+        best_epochs: list[int] = []
+        fold_times: list[float] = []
+        model_files: list[str] = []
+        param_count = 0
+        ram.sample()
+
+        for f_pos, fd in enumerate(ds["folds"]):
+            tf = time.perf_counter()
+            fold_id = int(fd["fold"])
+            _seed_torch(derive_stable_fold_seed(seed, "E13", fold_id, "inner_es"))
+            tr_cat, tr_num, tr_y, tr_w = fd["train"]
+            iv_cat, iv_num, iv_y, iv_w = fd["inner_val"]
+            ft_cat, ft_num, ft_y, ft_w = fd["full_train"]
+            va_cat, va_num, va_y, va_w = fd["val"]
+            emb_specs = _build_emb_specs(fd["ev1_vocab_size"], fd["et1_vocab_size"])
+
+            in_scaler = fit_l9_fold_scaler(tr_num)
+            tr_t = _make_tensors(tr_cat, tr_num, tr_y, tr_w, in_scaler, device)
+            iv_t = _make_tensors(iv_cat, iv_num, iv_y, iv_w, in_scaler, device)
+            model_es = _M5L9EntityEmbeddingMLP(
+                emb_specs=emb_specs,
+                n_num_features=n_num,
+                hidden_dim=hidden_dim,
+                dropout=dropout,
+            ).to(device)
+            if param_count == 0:
+                param_count = int(sum(p.numel() for p in model_es.parameters()))
+            be, _ = _train_single_run(
+                model_es,
+                tr_t,
+                max_epochs,
+                batch_size,
+                lr,
+                weight_decay,
+                device,
+                val_tensors=iv_t,
+                patience=patience,
+                p=tweedie_p,
+            )
+            best_epochs.append(be)
+
+            _seed_torch(derive_stable_fold_seed(seed, "E13", fold_id, "full_refit"))
+            ft_scaler = fit_l9_fold_scaler(ft_num)
+            ft_t = _make_tensors(ft_cat, ft_num, ft_y, ft_w, ft_scaler, device)
+            va_t = _make_tensors(va_cat, va_num, va_y, va_w, ft_scaler, device)
+            model = _M5L9EntityEmbeddingMLP(
+                emb_specs=emb_specs,
+                n_num_features=n_num,
+                hidden_dim=hidden_dim,
+                dropout=dropout,
+            ).to(device)
+            _, state = _train_single_run(
+                model,
+                ft_t,
+                be,
+                batch_size,
+                lr,
+                weight_decay,
+                device,
+                val_tensors=None,
+                patience=patience,
+                p=tweedie_p,
+            )
+            model.load_state_dict({k: v.to(device) for k, v in state.items()})
+            model.eval()
+            with torch.no_grad():
+                pred_flat = model(va_t[0], va_t[1], va_t[2]).detach().cpu().numpy()
+            raw_l9[f_pos] = np.clip(pred_flat, 0.0, None).reshape(horizon, n_g).T.astype(np.float32)
+
+            if save_models:
+                mf = paths.models_dir / f"e13_mlp_l9_fold_{fd['fold']}.pt"
+                l9_meta_records = l9_meta.to_dict(orient="records")
+                payload = {
+                    "checkpoint_schema_version": "e13_raw_l9_v1",
+                    "exp_id": "E13",
+                    "fold_id": fold_id,
+                    "model_state_dict": state,
                     "state_dict": state,
-                    "emb_specs": emb_specs,
-                    "ev1_vocab_size": fd["ev1_vocab_size"],
-                    "et1_vocab_size": fd["et1_vocab_size"],
-                    "n_num_features": n_num,
+                    "scaler": {
+                        "medians": ft_scaler[0],
+                        "mean": ft_scaler[1],
+                        "std": ft_scaler[2],
+                        "transform": "signed_log1p_zscore",
+                    },
                     "scaler_medians": ft_scaler[0],
                     "scaler_mean": ft_scaler[1],
                     "scaler_std": ft_scaler[2],
+                    "emb_specs": emb_specs,
+                    "ev1_vocab_size": fd["ev1_vocab_size"],
+                    "et1_vocab_size": fd["et1_vocab_size"],
+                    "hidden_dim": hidden_dim,
+                    "dropout": dropout,
+                    "n_num_features": n_num,
+                    "num_cols": list(ds["num_cols"]),
+                    "cat_cols": list(ds["cat_cols"]),
+                    "log_anchor_col": "origin_roll_mean_28",
+                    "tweedie_variance_power": float(tweedie_p),
+                    "horizon": horizon,
+                    "stride": stride,
+                    "min_origin": min_origin,
+                    "event_dist_cap": event_dist_cap,
+                    "weight_window_days": int(weight_window_days),
+                    "ev1_map": dict(fd.get("ev1_map", {})),
+                    "et1_map": dict(fd.get("et1_map", {})),
+                    "l9_meta_records": l9_meta_records,
                     "best_epoch": be,
-                },
-                mf,
-            )
-            model_files.append(str(mf))
+                }
+                _atomic_save_model_file(mf, lambda tmp_p, _pl=payload: torch.save(_pl, tmp_p))
+                model_files.append(str(mf))
 
-        fold_times.append(round(time.perf_counter() - tf, 2))
-        ram.sample()
+            fold_times.append(round(time.perf_counter() - tf, 2))
+            ram.sample()
 
-    peak_vram_mb = (
-        float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0))
-        if device.type == "cuda"
-        else 0.0
-    )
-    raw_oof_path = paths.models_dir / "oof_e13_mlp_l9_raw.npy"
-    np.save(raw_oof_path, raw_l9)
+        peak_vram_mb = (
+            float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0))
+            if device.type == "cuda"
+            else 0.0
+        )
+        ok_raw_l9, reason_raw_l9 = validate_oof_array(raw_l9, require_non_negative=True)
+        if not ok_raw_l9:
+            raise ValueError(f"[E13] Invalid raw L9 OOF predictions before saving: {reason_raw_l9}")
 
-    base_l9 = np.stack(
-        [
-            np.vstack([base_f64[f, ds["group_codes"] == g].sum(axis=0) for g in range(n_g)])
-            for f in range(n_folds)
-        ]
-    )
-    e08_l9_scores = score_l9_wrmsse(base_l9, ds["sales_l9"], ds)
-    e13_l9_scores = score_l9_wrmsse(raw_l9.astype(np.float64), ds["sales_l9"], ds)
+        raw_oof_path = paths.models_dir / "oof_e13_mlp_l9_raw.npy"
+        _atomic_save_npy(raw_oof_path, raw_l9)
 
-    rec_oof, lams = nested_lofo_l9_reconcile(
-        base_f64,
-        raw_l9.astype(np.float64),
-        ds["group_codes"],
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        evaluator=evaluator,
-        fold_splits=fold_splits,
-        clip_bounds=clip_bounds,
-        weight_window_days=weight_window_days,
-    )
+        base_l9 = np.stack(
+            [
+                np.vstack([base_f64[f, ds["group_codes"] == g].sum(axis=0) for g in range(n_g)])
+                for f in range(n_folds)
+            ]
+        )
+        e08_l9_scores = score_l9_wrmsse(base_l9, ds["sales_l9"], ds)
+        e13_l9_scores = score_l9_wrmsse(raw_l9.astype(np.float64), ds["sales_l9"], ds)
 
-    fold_wrmsse: list[float] = []
-    fold_level_wrmsse: dict[int, dict[int, float]] = {}
-    for f_pos, sp in enumerate(fold_splits):
-        ev = evaluator.evaluate_fold(
-            train_sales_2d=sales_mat[:, sp["train_idx"]],
-            train_prices_2d=price_mat[:, sp["train_idx"]],
-            val_true_2d=sales_mat[:, sp["val_idx"]],
-            val_pred_2d=rec_oof[f_pos],
+        rec_oof, lams = nested_lofo_l9_reconcile(
+            base_f64,
+            raw_l9.astype(np.float64),
+            ds["group_codes"],
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            evaluator=evaluator,
+            fold_splits=fold_splits,
+            clip_bounds=clip_bounds,
             weight_window_days=weight_window_days,
         )
-        fold_wrmsse.append(float(ev["wrmsse"]))
-        fold_level_wrmsse[int(sp["fold"])] = ev["level_wrmsse"]
 
-    cold_start_diag: dict[str, Any] | None = None
-    if day_wm_yr_wk is not None:
-        ref_oof = baseline_oof
-        if ref_oof is None:
-            e00_p = paths.models_dir / "oof_e00_seasonal_naive_7.npy"
-            if e00_p.is_file():
-                loaded_e00 = np.load(e00_p)
-                if loaded_e00.shape == rec_oof.shape:
-                    ref_oof = loaded_e00
-        if ref_oof is not None and ref_oof.shape == rec_oof.shape:
-            cold_start_diag = evaluate_cold_start_bound(
-                oof_preds=rec_oof,
-                baseline_oof=ref_oof,
-                sales_mat=sales_mat,
-                price_mat=price_mat,
-                day_wm_yr_wk=day_wm_yr_wk,
-                fold_splits=fold_splits,
+        fold_wrmsse: list[float] = []
+        fold_level_wrmsse: dict[int, dict[int, float]] = {}
+        for f_pos, sp in enumerate(fold_splits):
+            ev = evaluator.evaluate_fold(
+                train_sales_2d=sales_mat[:, sp["train_idx"]],
+                train_prices_2d=price_mat[:, sp["train_idx"]],
+                val_true_2d=sales_mat[:, sp["val_idx"]],
+                val_pred_2d=rec_oof[f_pos],
+                weight_window_days=weight_window_days,
             )
+            fold_wrmsse.append(float(ev["wrmsse"]))
+            fold_level_wrmsse[int(sp["fold"])] = ev["level_wrmsse"]
+
+        cold_start_diag: dict[str, Any] | None = None
+        if day_wm_yr_wk is not None:
+            ref_oof = baseline_oof
+            if ref_oof is None:
+                e00_p = paths.models_dir / "oof_e00_seasonal_naive_7.npy"
+                if e00_p.is_file():
+                    loaded_e00 = np.load(e00_p, allow_pickle=False)
+                    if loaded_e00.shape == rec_oof.shape:
+                        ref_oof = loaded_e00
+            if ref_oof is not None and ref_oof.shape == rec_oof.shape:
+                cold_start_diag = evaluate_cold_start_bound(
+                    oof_preds=rec_oof,
+                    baseline_oof=ref_oof,
+                    sales_mat=sales_mat,
+                    price_mat=price_mat,
+                    day_wm_yr_wk=day_wm_yr_wk,
+                    fold_splits=fold_splits,
+                )
+    finally:
+        ram.stop()
 
     train_time_sec = float(time.perf_counter() - t0)
+    peak_ram_mb: float | None = (
+        float(ram.peak_mb)
+        if (
+            ram.ram_status == "measured"
+            and ram.peak_mb is not None
+            and ram.peak_mb > 0.0
+        )
+        else None
+    )
     val_mean = float(np.mean(fold_wrmsse))
     decision: Literal["keep", "discard"] = "keep" if val_mean < reference_wrmsse else "discard"
     delta = val_mean - reference_wrmsse
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
-    cs_tag = (
-        f"; cold_start_max_ratio={cold_start_diag['max_cold_recent_ratio']:.4f}/"
-        f"{cold_start_diag['max_unseen_in_train_ratio']:.4f} "
-        f"({'PASS' if cold_start_diag['cold_start_ok'] else 'FAIL'}<=1.25x)"
-        if cold_start_diag is not None
-        else ""
-    )
+    cs_tag = _format_cold_start_note_tag(cold_start_diag, prefix="; ", suffix="")
     notes = (
         f"PyTorch MLP+EntityEmb L9 ({gpu_name}, params={param_count}, "
         f"vram={peak_vram_mb:.1f}MB, raw L9 WRMSSE={e13_l9_scores.mean():.4f} vs "
@@ -7824,6 +10137,11 @@ def run_e13_mlp_l9_reconciliation(
         "reference_wrmsse": float(reference_wrmsse),
         "reference_exp_id": reference_exp_id,
         "delta_wrmsse": float(delta),
+        "runtime_status": "measured",
+        "ram_status": ram.ram_status,
+        "ram_unit": ram.ram_unit,
+        "ram_measurement_scope": ram.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
         "reproducibility": get_reproducibility_metadata(seed),
     }
     if cold_start_diag is not None:
@@ -7845,7 +10163,7 @@ def run_e13_mlp_l9_reconciliation(
         fold_wrmsse=fold_wrmsse,
         fold_level_wrmsse=fold_level_wrmsse,
         train_time_sec=train_time_sec,
-        peak_ram_mb=float(ram.peak_mb),
+        peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
         extra_meta=extra_meta,
@@ -7861,6 +10179,7 @@ def run_e13_mlp_l9_reconciliation(
         ensemble_selection_version=ENSEMBLE_SELECTION_VERSION,
         l9_weight_window_version=L9_WEIGHT_WINDOW_VERSION,
         context_fingerprints=context_fingerprints,
+        save_models=bool(save_models),
     )
 
 
@@ -7928,31 +10247,494 @@ def _is_valid_sha256_hex(value: Any) -> bool:
 _COLD_START_DIAG_EXP_IDS: frozenset[str] = frozenset({"E10", "E11", "E11-DIR", "E12", "E13"})
 
 
-def _dispose_optuna_study_storage(study: Any) -> None:
-    """Giải phóng kết nối SQLite backend của Optuna study (tránh WinError 32 trên Windows)."""
-    if study is None:
-        return
+def _optuna_db_sidecar_paths(db_path: Path) -> list[Path]:
+    """Trả về danh sách đường dẫn sidecar SQLite (`-wal`, `-shm`, `-journal`) của `db_path`."""
+    return [Path(f"{db_path}{suffix}") for suffix in ("-wal", "-shm", "-journal")]
+
+
+def _format_optuna_db_error(
+    *,
+    fold_id: int,
+    study_name: str,
+    category: str,
+    db_path: Path,
+    sidecars: Sequence[Path],
+    root_cause: str,
+    preservation: str = (
+        "Original Optuna SQLite DB and any sidecar files were left untouched on disk."
+    ),
+    recovery: str | None = None,
+) -> str:
+    """Tạo thông báo lỗi fail-fast chuẩn hóa cho Optuna SQLite DB."""
+    sidecar_str = ", ".join(str(p) for p in sidecars) if sidecars else "none"
+    rec = recovery or (
+        f"Inspect/back up {db_path} (and any sidecar files) before manual SQLite recovery "
+        "(e.g., `sqlite3 <db> .recover`), or re-run with `force_fresh_study=True` / "
+        "`run_stage4_suite(..., force=True)` only if you intentionally want to discard "
+        "this fold study."
+    )
+    return (
+        f"[E09][fold={fold_id}][study={study_name}] {category}: "
+        f"db_path={db_path}; sidecars=[{sidecar_str}]; "
+        f"root_cause={root_cause}; preservation={preservation}; recovery={rec}"
+    )
+
+
+def _unlink_optuna_db_and_sidecars(
+    db_path: Path,
+    *,
+    fold_id: int,
+    study_name: str,
+) -> None:
+    """Xóa an toàn DB Optuna và sidecar khi `force_fresh_study=True` (fail-fast nếu đang khóa)."""
     try:
-        storage_obj = getattr(study, "_storage", None)
-        if storage_obj is None:
-            return
-        for candidate in (storage_obj, getattr(storage_obj, "_backend", None)):
-            if candidate is None:
-                continue
-            remove_session = getattr(candidate, "remove_session", None)
-            if callable(remove_session):
+        sidecars = [p for p in _optuna_db_sidecar_paths(db_path) if p.exists()]
+        db_exists = db_path.exists()
+    except OSError as exc:
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Undetermined Optuna DB/sidecar state during force reset",
+                db_path=db_path,
+                sidecars=[],
+                root_cause=f"{type(exc).__name__}: {exc}",
+            )
+        ) from exc
+
+    if db_exists:
+        try:
+            st = db_path.stat()
+            header = b""
+            if st.st_size > 0:
+                with db_path.open("rb") as fh:
+                    header = fh.read(16)
+        except OSError as exc:
+            raise RuntimeError(
+                _format_optuna_db_error(
+                    fold_id=fold_id,
+                    study_name=study_name,
+                    category="Optuna DB inaccessible during force reset",
+                    db_path=db_path,
+                    sidecars=sidecars,
+                    root_cause=f"{type(exc).__name__}: {exc}",
+                )
+            ) from exc
+
+        if st.st_size > 0 and header == b"SQLite format 3\x00":
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(str(db_path), timeout=0.05)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("ROLLBACK")
+            except (sqlite3.DatabaseError, OSError) as exc:
+                raw_code = getattr(exc, "sqlite_errorcode", None)
+                base_code = (int(raw_code) & 0xFF) if raw_code is not None else None
+                msg_l = str(exc).lower()
+                is_lock_or_io = (
+                    isinstance(exc, OSError)
+                    or base_code in {3, 5, 6, 7, 8, 9, 10, 13, 14, 15, 22, 23}
+                    or "locked" in msg_l
+                    or "busy" in msg_l
+                )
+                if is_lock_or_io:
+                    raise RuntimeError(
+                        _format_optuna_db_error(
+                            fold_id=fold_id,
+                            study_name=study_name,
+                            category="Optuna DB locked/inaccessible during force reset",
+                            db_path=db_path,
+                            sidecars=sidecars,
+                            root_cause=f"{type(exc).__name__}: {exc}",
+                        )
+                    ) from exc
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        try:
+            db_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise RuntimeError(
+                _format_optuna_db_error(
+                    fold_id=fold_id,
+                    study_name=study_name,
+                    category="Failed to unlink Optuna DB during force reset",
+                    db_path=db_path,
+                    sidecars=sidecars,
+                    root_cause=f"{type(exc).__name__}: {exc}",
+                    preservation=(
+                        "Sidecars were preserved because the main DB could not be unlinked."
+                    ),
+                )
+            ) from exc
+
+    if db_path.exists():
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Optuna DB still exists after unlink during force reset",
+                db_path=db_path,
+                sidecars=sidecars,
+                root_cause="db_path remained on disk after unlink",
+            )
+        )
+
+    for sc in sidecars:
+        try:
+            sc.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError(
+                _format_optuna_db_error(
+                    fold_id=fold_id,
+                    study_name=study_name,
+                    category="Failed to unlink Optuna SQLite sidecar during force reset",
+                    db_path=db_path,
+                    sidecars=sidecars,
+                    root_cause=f"{sc}: {type(exc).__name__}: {exc}",
+                )
+            ) from exc
+
+
+def _get_optuna_expected_schema() -> tuple[str, int, set[str]]:
+    """Lấy head `alembic_version`, `SCHEMA_VERSION` và tập bảng chuẩn của Optuna hiện hành."""
+    from alembic import config as alembic_config
+    from alembic import script as alembic_script
+    from optuna.storages._rdb import models as optuna_models
+    from optuna.storages._rdb import storage as optuna_rdb_storage
+
+    rdb_dir = os.path.dirname(optuna_rdb_storage.__file__)
+    alembic_cfg = alembic_config.Config(os.path.join(rdb_dir, "alembic.ini"))
+    alembic_cfg.set_main_option(
+        "script_location",
+        optuna_rdb_storage.escape_alembic_config_value(os.path.join(rdb_dir, "alembic")),
+    )
+    head = alembic_script.ScriptDirectory.from_config(alembic_cfg).get_current_head()
+    if head is None:
+        raise RuntimeError("Failed to resolve Optuna alembic head revision.")
+    return (
+        str(head),
+        int(optuna_models.SCHEMA_VERSION),
+        set(optuna_models.BaseModel.metadata.tables.keys()),
+    )
+
+
+def _inspect_optuna_sqlite_db(
+    db_path: Path,
+    *,
+    fold_id: int,
+    study_name: str,
+) -> str:
+    """Kiểm tra tiền khởi động Optuna SQLite DB khi `force_fresh_study=False`."""
+    try:
+        sidecars = [p for p in _optuna_db_sidecar_paths(db_path) if p.exists()]
+        exists = db_path.exists()
+    except OSError as exc:
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Undetermined Optuna DB/sidecar state (OSError)",
+                db_path=db_path,
+                sidecars=[],
+                root_cause=f"{type(exc).__name__}: {exc}",
+            )
+        ) from exc
+
+    if not exists:
+        if sidecars:
+            raise RuntimeError(
+                _format_optuna_db_error(
+                    fold_id=fold_id,
+                    study_name=study_name,
+                    category="Orphaned SQLite sidecars without main Optuna DB",
+                    db_path=db_path,
+                    sidecars=sidecars,
+                    root_cause=(
+                        "Main DB is missing while residual WAL/SHM/journal sidecar(s) exist."
+                    ),
+                )
+            )
+        return "fresh"
+
+    try:
+        st = db_path.stat()
+    except OSError as exc:
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Transient/I/O error during stat() on Optuna DB",
+                db_path=db_path,
+                sidecars=sidecars,
+                root_cause=f"{type(exc).__name__}: {exc}",
+            )
+        ) from exc
+
+    ro_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+
+    if st.st_size == 0:
+        if sidecars:
+            raise RuntimeError(
+                _format_optuna_db_error(
+                    fold_id=fold_id,
+                    study_name=study_name,
+                    category="0-byte Optuna DB with residual SQLite sidecars",
+                    db_path=db_path,
+                    sidecars=sidecars,
+                    root_cause="0-byte DB cannot safely co-exist with orphaned SQLite sidecar(s).",
+                )
+            )
+        conn_z: sqlite3.Connection | None = None
+        try:
+            with db_path.open("rb") as fh:
+                _ = fh.read(1)
+            conn_z = sqlite3.connect(ro_uri, uri=True, timeout=0.5)
+            q_rows = conn_z.execute("PRAGMA quick_check").fetchall()
+            if q_rows != [("ok",)]:
+                raise RuntimeError(
+                    _format_optuna_db_error(
+                        fold_id=fold_id,
+                        study_name=study_name,
+                        category="0-byte Optuna DB failed PRAGMA quick_check",
+                        db_path=db_path,
+                        sidecars=sidecars,
+                        root_cause=f"PRAGMA quick_check returned {q_rows!r}",
+                    )
+                )
+        except (KeyboardInterrupt, SystemExit, InterruptedError):
+            raise
+        except RuntimeError:
+            raise
+        except (sqlite3.DatabaseError, OSError) as exc:
+            raise RuntimeError(
+                _format_optuna_db_error(
+                    fold_id=fold_id,
+                    study_name=study_name,
+                    category="0-byte Optuna DB locked or inaccessible",
+                    db_path=db_path,
+                    sidecars=sidecars,
+                    root_cause=f"{type(exc).__name__}: {exc}",
+                )
+            ) from exc
+        finally:
+            if conn_z is not None:
                 try:
-                    remove_session()
+                    conn_z.close()
                 except Exception:
                     pass
-            engine = getattr(candidate, "engine", None)
-            if engine is not None:
-                try:
-                    engine.dispose()
-                except Exception:
-                    pass
-    except Exception:
-        pass
+        return "zero_byte"
+
+    if st.st_size < 100:
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Confirmed SQLite corruption (truncated file < 100 bytes)",
+                db_path=db_path,
+                sidecars=sidecars,
+                root_cause=f"File size {st.st_size} bytes is smaller than 100-byte SQLite header.",
+            )
+        )
+
+    try:
+        with db_path.open("rb") as fh:
+            header = fh.read(16)
+    except OSError as exc:
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Transient/I/O error reading Optuna DB header",
+                db_path=db_path,
+                sidecars=sidecars,
+                root_cause=f"{type(exc).__name__}: {exc}",
+            )
+        ) from exc
+
+    if header != b"SQLite format 3\x00":
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Confirmed SQLite corruption (invalid SQLite file header)",
+                db_path=db_path,
+                sidecars=sidecars,
+                root_cause=f"Header {header!r} != b'SQLite format 3\\x00'",
+            )
+        )
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+        rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if rows != [("ok",)]:
+            raise RuntimeError(
+                _format_optuna_db_error(
+                    fold_id=fold_id,
+                    study_name=study_name,
+                    category="Confirmed SQLite corruption (PRAGMA integrity_check failed)",
+                    db_path=db_path,
+                    sidecars=sidecars,
+                    root_cause=f"PRAGMA integrity_check returned {rows!r}",
+                )
+            )
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if tables:
+            if "alembic_version" not in tables and "studies" not in tables:
+                raise RuntimeError(
+                    _format_optuna_db_error(
+                        fold_id=fold_id,
+                        study_name=study_name,
+                        category="Non-Optuna SQLite schema in DB",
+                        db_path=db_path,
+                        sidecars=sidecars,
+                        root_cause=(
+                            f"Unexpected SQLite tables {sorted(tables)!r} without Optuna schema."
+                        ),
+                    )
+                )
+            expected_head, expected_schema_ver, expected_tables = _get_optuna_expected_schema()
+            if "alembic_version" in tables:
+                alembic_rows = conn.execute(
+                    "SELECT version_num FROM alembic_version"
+                ).fetchall()
+                if len(alembic_rows) != 1 or str(alembic_rows[0][0]) != expected_head:
+                    raise RuntimeError(
+                        _format_optuna_db_error(
+                            fold_id=fold_id,
+                            study_name=study_name,
+                            category="Optuna storage schema/version incompatibility",
+                            db_path=db_path,
+                            sidecars=sidecars,
+                            root_cause=(
+                                f"alembic_version={alembic_rows!r} != expected {expected_head!r}"
+                            ),
+                        )
+                    )
+            if "version_info" in tables:
+                vi_rows = conn.execute("SELECT schema_version FROM version_info").fetchall()
+                if len(vi_rows) > 1 or (
+                    len(vi_rows) == 1 and vi_rows[0][0] != expected_schema_ver
+                ):
+                    raise RuntimeError(
+                        _format_optuna_db_error(
+                            fold_id=fold_id,
+                            study_name=study_name,
+                            category="Optuna storage schema/version incompatibility",
+                            db_path=db_path,
+                            sidecars=sidecars,
+                            root_cause=(
+                                f"version_info.schema_version={vi_rows!r} != "
+                                f"expected {expected_schema_ver!r}"
+                            ),
+                        )
+                    )
+            missing_tables = sorted(expected_tables - tables)
+            if missing_tables or "alembic_version" not in tables:
+                raise RuntimeError(
+                    _format_optuna_db_error(
+                        fold_id=fold_id,
+                        study_name=study_name,
+                        category="Optuna storage schema/version incompatibility",
+                        db_path=db_path,
+                        sidecars=sidecars,
+                        root_cause=(
+                            f"Missing required Optuna schema tables={missing_tables!r}; "
+                            f"has_alembic={'alembic_version' in tables}"
+                        ),
+                    )
+                )
+    except (KeyboardInterrupt, SystemExit, InterruptedError):
+        raise
+    except RuntimeError:
+        raise
+    except sqlite3.DatabaseError as exc:
+        raw_code = getattr(exc, "sqlite_errorcode", None)
+        base_code = (int(raw_code) & 0xFF) if raw_code is not None else None
+        if base_code in {11, 24, 26}:
+            category = "Confirmed SQLite corruption"
+        elif base_code in {3, 5, 6, 7, 8, 9, 10, 13, 14, 15, 22, 23}:
+            category = "Transient SQLite lock/I/O/permission error"
+        else:
+            category = "Undetermined SQLite database error"
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category=category,
+                db_path=db_path,
+                sidecars=sidecars,
+                root_cause=f"{type(exc).__name__} (sqlite_errorcode={raw_code}): {exc}",
+            )
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            _format_optuna_db_error(
+                fold_id=fold_id,
+                study_name=study_name,
+                category="Transient/I/O/permission error inspecting Optuna DB",
+                db_path=db_path,
+                sidecars=sidecars,
+                root_cause=f"{type(exc).__name__}: {exc}",
+            )
+        ) from exc
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return "valid"
+
+
+def _dispose_optuna_study_storage(study: Any, *, storage: Any = None) -> None:
+    """Giải phóng kết nối SQLite/SQLAlchemy của Optuna study và storage không phụ thuộc GC."""
+    seen_ids: set[int] = set()
+    storage_candidates: list[Any] = []
+    for st_obj in (storage, getattr(study, "_storage", None) if study is not None else None):
+        if st_obj is not None and id(st_obj) not in seen_ids:
+            seen_ids.add(id(st_obj))
+            storage_candidates.append(st_obj)
+
+    for storage_obj in storage_candidates:
+        try:
+            for candidate in (storage_obj, getattr(storage_obj, "_backend", None)):
+                if candidate is None:
+                    continue
+                remove_session = getattr(candidate, "remove_session", None)
+                if callable(remove_session):
+                    try:
+                        remove_session()
+                    except Exception:
+                        pass
+                scoped_session = getattr(candidate, "scoped_session", None)
+                if scoped_session is not None:
+                    remove_fn = getattr(scoped_session, "remove", None)
+                    if callable(remove_fn):
+                        try:
+                            remove_fn()
+                        except Exception:
+                            pass
+                engine = getattr(candidate, "engine", None)
+                if engine is not None:
+                    try:
+                        engine.dispose()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
 
 def _score_value_matches(raw_val: Any, actual_val: float, tol: float = 1e-4) -> bool:
@@ -8408,16 +11190,7 @@ def _rebuild_rescored_notes(exp_id: str, data: dict[str, Any]) -> str:
     delta_val = data.get("delta_wrmsse")
     delta_str = f"{float(delta_val):+.4f}" if delta_val is not None else "n/a"
     cs_diag = data.get("cold_start_diagnostics")
-    cs_tag = (
-        f"; cold_start_max_ratio={cs_diag['max_cold_recent_ratio']:.4f}/"
-        f"{cs_diag['max_unseen_in_train_ratio']:.4f} "
-        f"({'PASS' if cs_diag['cold_start_ok'] else 'FAIL'}<=1.25x)"
-        if isinstance(cs_diag, dict)
-        and "max_cold_recent_ratio" in cs_diag
-        and "max_unseen_in_train_ratio" in cs_diag
-        and "cold_start_ok" in cs_diag
-        else ""
-    )
+    cs_tag = _format_cold_start_note_tag(cs_diag, prefix="; ", suffix="")
 
     if exp_id == "E10":
         cand_names = data.get("candidate_names", [])
@@ -8487,6 +11260,20 @@ def _rebuild_rescored_notes(exp_id: str, data: dict[str, Any]) -> str:
             r"delta_vs_ref=[+-]?\d+(?:\.\d+)?", f"delta_vs_ref={delta_str}", old_notes
         )
     if exp_id in {"E11", "E11-DIR"}:
+        if exp_id == "E11-DIR":
+            dir_prefix = _format_dir_note_prefix(data.get("dir_diagnostics"))
+            if dir_prefix:
+                dir_pat = r"DIR_pass=[^,]*,\s*ratio_5col=[^,]*,\s*ratio_3col=[^,]*,\s*"
+                if re.search(dir_pat, old_notes):
+                    old_notes = re.sub(
+                        dir_pat,
+                        dir_prefix,
+                        old_notes,
+                    )
+                elif "delta_vs_ref=" in old_notes:
+                    old_notes = old_notes.replace("delta_vs_ref=", f"{dir_prefix}delta_vs_ref=", 1)
+                elif "folds=" in old_notes:
+                    old_notes = old_notes.replace("folds=", f"{dir_prefix}folds=", 1)
         if isinstance(cs_diag, dict):
             max_rec = cs_diag.get("max_cold_recent_ratio")
             max_uns = cs_diag.get("max_unseen_in_train_ratio")
@@ -8507,6 +11294,330 @@ def _rebuild_rescored_notes(exp_id: str, data: dict[str, Any]) -> str:
     return old_notes
 
 
+def _evaluate_satisficing_for_meta(
+    data: Mapping[str, Any],
+    thresholds: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Đánh giá lại `satisficing` trong bộ nhớ từ metadata đối chiếu ngưỡng hiện hành."""
+    metrics: dict[str, Any] = {}
+    rt_hint = (
+        str(data.get("runtime_status", "")).strip().lower()
+        if data.get("runtime_status") is not None
+        else ""
+    )
+    if "train_time_sec" in data:
+        if rt_hint in {"unavailable", "partial_resumed", "not_measured"}:
+            metrics["train_time_sec"] = None
+            metrics["runtime_status"] = data.get("runtime_status")
+        else:
+            metrics["train_time_sec"] = data["train_time_sec"]
+            if data.get("runtime_status") is not None:
+                metrics["runtime_status"] = data["runtime_status"]
+    elif rt_hint in {"unavailable", "partial_resumed", "not_measured"}:
+        metrics["train_time_sec"] = None
+        metrics["runtime_status"] = data.get("runtime_status")
+
+    rm_hint = (
+        str(data.get("ram_status", "")).strip().lower()
+        if data.get("ram_status") is not None
+        else ""
+    )
+    if "peak_ram_mb" in data:
+        if rm_hint in {"unavailable", "partial_resumed", "not_measured"}:
+            metrics["peak_ram_mb"] = None
+            metrics["ram_status"] = data.get("ram_status")
+        else:
+            metrics["peak_ram_mb"] = data["peak_ram_mb"]
+            if data.get("ram_status") is not None:
+                metrics["ram_status"] = data["ram_status"]
+    elif rm_hint in {"unavailable", "partial_resumed", "not_measured"}:
+        metrics["peak_ram_mb"] = None
+        metrics["ram_status"] = data.get("ram_status")
+
+    if "min_pred" in data:
+        metrics["min_pred"] = data["min_pred"]
+    if "all_preds_finite" in data:
+        metrics["all_preds_finite"] = data["all_preds_finite"]
+    if "p95_latency_ms" in data:
+        metrics["p95_latency_ms"] = data["p95_latency_ms"]
+    if "latency_status" in data:
+        metrics["latency_status"] = data["latency_status"]
+
+    return check_satisficing_metrics(metrics=metrics, thresholds=thresholds)
+
+
+def _compute_model_eligibility(
+    exp_id: str,
+    data: Mapping[str, Any],
+    thresholds: Mapping[str, Any],
+    *,
+    cold_start_eval: Mapping[str, Any] | None = None,
+    models_dir: Path | None = None,
+    n_folds: int | None = None,
+) -> dict[str, Any]:
+    """Tính `model_eligibility` 4 tầng (`ELIGIBLE`/`PROVISIONAL_UNMEASURED`/`INELIGIBLE`)."""
+    sat = _evaluate_satisficing_for_meta(data, thresholds)
+    sat_statuses = sat.get("statuses") or {}
+
+    pred_validity_status = str(sat_statuses.get("pred_validity", CheckStatus.NOT_MEASURED.value))
+
+    if exp_id in {"E00", "E01"} or data.get("structural_zero_version") == "disabled":
+        sz_status = CheckStatus.NOT_APPLICABLE.value
+    else:
+        audit = data.get("oof_release_zero_audit")
+        if isinstance(audit, Mapping) and isinstance(audit.get("compliant"), (bool, np.bool_)):
+            sz_status = (
+                CheckStatus.PASS.value if bool(audit["compliant"]) else CheckStatus.FAIL.value
+            )
+        else:
+            sz_status = CheckStatus.NOT_MEASURED.value
+
+    ram_hint = (
+        str(data.get("ram_status", "")).strip().lower()
+        if data.get("ram_status") is not None
+        else ""
+    )
+    if ram_hint in {"unavailable", "partial_resumed", "not_measured"}:
+        ram_status = CheckStatus.NOT_MEASURED.value
+    elif ram_hint == "invalid":
+        ram_status = CheckStatus.INVALID.value
+    else:
+        ram_status = str(sat_statuses.get("ram", CheckStatus.NOT_MEASURED.value))
+
+    rt_hint = (
+        str(data.get("runtime_status", "")).strip().lower()
+        if data.get("runtime_status") is not None
+        else ""
+    )
+    rb = data.get("runtime_breakdown")
+    rb_hint = (
+        str(rb.get("runtime_status", "")).strip().lower()
+        if isinstance(rb, Mapping) and rb.get("runtime_status") is not None
+        else ""
+    )
+    if exp_id in {"E10", "E12", "E13"}:
+        if rt_hint in {"unavailable", "partial_resumed", "not_measured"} or rb_hint in {
+            "unavailable",
+            "partial_resumed",
+            "not_measured",
+        }:
+            runtime_status = CheckStatus.NOT_MEASURED.value
+        elif rt_hint == "invalid" or rb_hint == "invalid":
+            runtime_status = CheckStatus.INVALID.value
+        elif isinstance(rb, Mapping) and "cv_reproduction_runtime_sec" in rb:
+            cv_rt = rb.get("cv_reproduction_runtime_sec")
+            if cv_rt is None:
+                runtime_status = CheckStatus.NOT_MEASURED.value
+            else:
+                cv_sat = check_satisficing_metrics(
+                    metrics={"train_time_sec": cv_rt},
+                    thresholds=thresholds,
+                )
+                runtime_status = str(
+                    (cv_sat.get("statuses") or {}).get("runtime", CheckStatus.NOT_MEASURED.value)
+                )
+        else:
+            runtime_status = str(sat_statuses.get("runtime", CheckStatus.NOT_MEASURED.value))
+    else:
+        if rt_hint in {"unavailable", "partial_resumed", "not_measured"}:
+            runtime_status = CheckStatus.NOT_MEASURED.value
+        elif rt_hint == "invalid":
+            runtime_status = CheckStatus.INVALID.value
+        elif isinstance(rb, Mapping) and "measured_step_wall_clock_sec" in rb:
+            step_rt = rb.get("measured_step_wall_clock_sec")
+            if step_rt is None:
+                runtime_status = CheckStatus.NOT_MEASURED.value
+            else:
+                step_sat = check_satisficing_metrics(
+                    metrics={"train_time_sec": step_rt},
+                    thresholds=thresholds,
+                )
+                runtime_status = str(
+                    (step_sat.get("statuses") or {}).get("runtime", CheckStatus.NOT_MEASURED.value)
+                )
+        else:
+            runtime_status = str(sat_statuses.get("runtime", CheckStatus.NOT_MEASURED.value))
+
+    cs_src = cold_start_eval if cold_start_eval is not None else data.get("cold_start_diagnostics")
+    valid_check_statuses = {s.value for s in CheckStatus}
+    if isinstance(cs_src, Mapping):
+        raw_cs_st = cs_src.get("cold_start_status")
+        if raw_cs_st in valid_check_statuses:
+            cs_status = str(raw_cs_st)
+        else:
+            r_map = cs_src.get("cold_recent_ratio_per_fold") or {}
+            u_map = cs_src.get("unseen_in_train_ratio_per_fold") or {}
+            all_vals = list(r_map.values()) + list(u_map.values())
+            has_nonfinite = any(
+                v is not None
+                and (isinstance(v, (bool, np.bool_)) or not math.isfinite(float(v)))
+                for v in all_vals
+            )
+            if has_nonfinite:
+                cs_status = CheckStatus.INVALID.value
+            elif cs_src.get("cold_start_ok") is True:
+                cs_status = CheckStatus.PASS.value
+            elif cs_src.get("cold_start_ok") is False:
+                cs_status = CheckStatus.FAIL.value
+            else:
+                cs_status = CheckStatus.INVALID.value
+    else:
+        cs_status = CheckStatus.NOT_MEASURED.value
+
+    if models_dir is not None:
+        oof_p = _resolve_artifact_path(data.get("oof_path"), models_dir)
+        oof_valid = oof_p is not None and oof_p.is_file() and oof_p.stat().st_size > 0
+    else:
+        oof_valid = (
+            isinstance(data.get("oof_path"), (str, Path))
+            and bool(str(data.get("oof_path")).strip())
+        )
+
+    raw_mf = data.get("model_files")
+    save_models_flag = data.get("save_models")
+    if exp_id == "E00":
+        serving_artifact_mode = "oof_only"
+        artifact_status = CheckStatus.PASS.value if oof_valid else CheckStatus.FAIL.value
+    elif exp_id == "E10":
+        has_weights = (
+            isinstance(data.get("consensus_weights"), Mapping)
+            and len(data.get("consensus_weights") or {}) > 0
+        )
+        serving_artifact_mode = "ensemble_weights" if has_weights else "oof_only"
+        mf_ok = raw_mf in (None, [])
+        artifact_status = (
+            CheckStatus.PASS.value if (oof_valid and mf_ok) else CheckStatus.FAIL.value
+        )
+    elif save_models_flag is False:
+        serving_artifact_mode = "oof_only"
+        mf_ok = raw_mf in (None, [])
+        artifact_status = (
+            CheckStatus.PASS.value if (oof_valid and mf_ok) else CheckStatus.FAIL.value
+        )
+    else:
+        mf_valid = isinstance(raw_mf, (list, tuple)) and len(raw_mf) > 0
+        if mf_valid and n_folds is not None:
+            mf_valid = len(raw_mf) == int(n_folds)
+        if mf_valid and models_dir is not None:
+            for mf in raw_mf:
+                if not isinstance(mf, (str, Path)):
+                    mf_valid = False
+                    break
+                rmf = _resolve_artifact_path(mf, models_dir)
+                if rmf is None or not rmf.is_file() or rmf.stat().st_size <= 0:
+                    mf_valid = False
+                    break
+        if oof_valid and mf_valid:
+            serving_artifact_mode = "deployable_checkpoints"
+            artifact_status = CheckStatus.PASS.value
+        else:
+            serving_artifact_mode = "oof_only" if oof_valid else "invalid"
+            artifact_status = CheckStatus.FAIL.value
+
+    statuses = {
+        "pred_validity": pred_validity_status,
+        "structural_zero": sz_status,
+        "ram": ram_status,
+        "runtime": runtime_status,
+        "cold_start": cs_status,
+        "artifact_contract": artifact_status,
+    }
+    status_vals = list(statuses.values())
+    if any(
+        st in {CheckStatus.FAIL.value, CheckStatus.INVALID.value, CheckStatus.NO_SAMPLES.value}
+        for st in status_vals
+    ):
+        eligibility = "INELIGIBLE"
+    elif any(st == CheckStatus.NOT_MEASURED.value for st in status_vals):
+        eligibility = "PROVISIONAL_UNMEASURED"
+    else:
+        eligibility = "ELIGIBLE"
+
+    out: dict[str, Any] = {
+        "model_eligibility": eligibility,
+        "statuses": statuses,
+        "serving_artifact_mode": serving_artifact_mode,
+        "satisficing": sat,
+        "cold_start_source": (
+            "meta_cold_start_diagnostics"
+            if isinstance(data.get("cold_start_diagnostics"), Mapping)
+            else ("oof_in_memory" if cold_start_eval is not None else "unavailable")
+        ),
+    }
+    if isinstance(cs_src, Mapping):
+        out["cold_start_summary"] = {
+            "cold_start_status": cs_status,
+            "max_cold_recent_ratio": cs_src.get("max_cold_recent_ratio"),
+            "max_unseen_in_train_ratio": cs_src.get("max_unseen_in_train_ratio"),
+            "cold_start_ok": cs_src.get("cold_start_ok"),
+        }
+    return out
+
+
+def _assess_experiment_eligibility(
+    exp_id: str,
+    data: dict[str, Any],
+    thresholds: Mapping[str, Any],
+    *,
+    baseline_oof: np.ndarray | None = None,
+    sales_mat: np.ndarray | None = None,
+    price_mat: np.ndarray | None = None,
+    day_wm_yr_wk: np.ndarray | None = None,
+    fold_splits: Sequence[dict[str, Any]] | None = None,
+    models_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Đánh giá `satisficing`, cold-start từ OOF (không sửa `meta` E02..E09) và eligibility."""
+    cold_start_eval: dict[str, Any] | None = None
+    existing_cs = data.get("cold_start_diagnostics")
+    if isinstance(existing_cs, Mapping):
+        cold_start_eval = dict(existing_cs)
+    elif (
+        baseline_oof is not None
+        and sales_mat is not None
+        and price_mat is not None
+        and day_wm_yr_wk is not None
+        and fold_splits is not None
+    ):
+        oof_p = (
+            _resolve_artifact_path(data.get("oof_path"), models_dir)
+            if models_dir is not None
+            else (
+                Path(data["oof_path"])
+                if isinstance(data.get("oof_path"), (str, Path))
+                else None
+            )
+        )
+        if oof_p is not None and oof_p.is_file():
+            try:
+                oof_arr = np.load(oof_p, allow_pickle=False)
+                if oof_arr.shape == baseline_oof.shape:
+                    cold_start_eval = evaluate_cold_start_bound(
+                        oof_preds=oof_arr,
+                        baseline_oof=baseline_oof,
+                        sales_mat=sales_mat,
+                        price_mat=price_mat,
+                        day_wm_yr_wk=day_wm_yr_wk,
+                        fold_splits=list(fold_splits),
+                    )
+            except Exception:
+                cold_start_eval = None
+
+    elig = _compute_model_eligibility(
+        exp_id,
+        data,
+        thresholds,
+        cold_start_eval=cold_start_eval,
+        models_dir=models_dir,
+        n_folds=(len(fold_splits) if fold_splits is not None else None),
+    )
+    data["satisficing"] = elig["satisficing"]
+    data["model_eligibility"] = elig["model_eligibility"]
+    data["eligibility_details"] = {
+        k: v for k, v in elig.items() if k != "satisficing"
+    }
+    return elig
+
+
 def _try_load_cached_meta(
     meta_path: Path,
     *,
@@ -8519,10 +11630,14 @@ def _try_load_cached_meta(
     require_cv_protocol_version: bool = False,
     require_ensemble_selection_version: bool = False,
     require_l9_weight_window_version: bool = False,
-    require_oof_fingerprint: bool = False,
+    require_oof_fingerprint: bool = True,
+    require_fallback_oof_fingerprint: bool = False,
     expected_input_fingerprints: dict[str, str] | None = None,
     expected_candidate_names: Sequence[str] | None = None,
     require_raw_oof_fingerprint: bool = False,
+    require_optuna_study: bool = False,
+    expected_save_models: bool | None = None,
+    require_artifact_contract: bool = False,
     expected_exp_id: str | None = None,
     expected_model_name: str | None = None,
     expected_fit_context_sha256: str | None = None,
@@ -8562,6 +11677,12 @@ def _try_load_cached_meta(
     if (
         require_cv_protocol_version
         and data.get("cv_protocol_version") != expected_cv_protocol_version
+    ):
+        return None
+
+    if (
+        require_artifact_contract
+        and data.get("cache_artifact_contract_version") != CACHE_ARTIFACT_CONTRACT_VERSION
     ):
         return None
 
@@ -8619,23 +11740,32 @@ def _try_load_cached_meta(
         if actual_oof_sha != stored_oof_sha:
             return None
 
-    # Kiểm tra SHA-256 của fallback OOF (nếu metadata có khai báo).
+    # Kiểm tra SHA-256 và tính hợp lệ của fallback OOF (nếu metadata có khai báo hoặc bắt buộc).
     stored_fb_sha = data.get("fallback_oof_sha256")
-    if stored_fb_sha is not None:
-        if not _is_valid_sha256_hex(stored_fb_sha):
-            return None
+    has_fb_key = "fallback_oof_path" in data
+    if require_fallback_oof_fingerprint or stored_fb_sha is not None or has_fb_key:
         fb_p = _resolve_artifact_path(data.get("fallback_oof_path"), meta_path.parent)
         if fb_p is None:
+            return None
+        if not _is_valid_sha256_hex(stored_fb_sha):
             return None
         try:
             if compute_file_sha256(fb_p) != stored_fb_sha:
                 return None
         except OSError:
             return None
+        try:
+            fb_arr = np.load(fb_p, allow_pickle=False)
+        except Exception:
+            return None
+        fb_ok, _ = validate_oof_array(fb_arr, require_non_negative=True)
+        if not fb_ok:
+            return None
 
-    # Kiểm tra SHA-256 và tính hợp lệ của raw L9 OOF (E12, E13).
+    # Kiểm tra SHA-256 và tính hợp lệ của raw L9 OOF (E12, E13 hoặc nếu metadata khai báo).
     stored_raw_sha = data.get("raw_oof_sha256")
-    if require_raw_oof_fingerprint or stored_raw_sha is not None:
+    has_raw_key = "raw_oof_path" in data
+    if require_raw_oof_fingerprint or stored_raw_sha is not None or has_raw_key:
         raw_p = _resolve_artifact_path(data.get("raw_oof_path"), meta_path.parent)
         if raw_p is None:
             return None
@@ -8644,11 +11774,110 @@ def _try_load_cached_meta(
         try:
             if compute_file_sha256(raw_p) != stored_raw_sha:
                 return None
+        except OSError:
+            return None
+        try:
             raw_arr = np.load(raw_p, allow_pickle=False)
         except Exception:
             return None
         raw_ok, _ = validate_oof_array(raw_arr, require_non_negative=True)
         if not raw_ok:
+            return None
+
+    # Kiểm tra model_files & model_files_sha256 theo kỳ vọng save_models / thực tế trên đĩa.
+    raw_model_files = data.get("model_files")
+    if expected_save_models is True:
+        if data.get("save_models") is not True:
+            return None
+    elif expected_save_models is False:
+        if data.get("save_models") not in (None, False):
+            return None
+        if raw_model_files not in (None, []):
+            return None
+        if data.get("model_files_sha256") not in (None, []):
+            return None
+
+    require_models_now = (
+        data.get("save_models") is True
+        or expected_save_models is True
+        or (
+            raw_model_files is not None
+            and (not isinstance(raw_model_files, list) or len(raw_model_files) > 0)
+        )
+    )
+    if require_models_now:
+        if not isinstance(raw_model_files, list):
+            return None
+        if fold_splits is not None:
+            if len(raw_model_files) != len(fold_splits):
+                return None
+        elif len(raw_model_files) == 0:
+            return None
+        resolved_mfs: list[Path] = []
+        for mf in raw_model_files:
+            if not isinstance(mf, (str, Path)):
+                return None
+            rmf = _resolve_artifact_path(mf, meta_path.parent)
+            if rmf is None or not rmf.is_file() or rmf.stat().st_size <= 0:
+                return None
+            resolved_mfs.append(rmf)
+        bind_exp_id = str(expected_exp_id or data.get("exp_id") or "").strip() or None
+        bind_ok, _ = _validate_model_files_binding(
+            raw_model_files,
+            resolved_mfs,
+            exp_id=bind_exp_id,
+            fold_splits=fold_splits,
+        )
+        if not bind_ok:
+            return None
+        stored_mf_shas = data.get("model_files_sha256")
+        if not isinstance(stored_mf_shas, list) or len(stored_mf_shas) != len(resolved_mfs):
+            return None
+        for rmf, s_sha in zip(resolved_mfs, stored_mf_shas):
+            if not _is_valid_sha256_hex(s_sha):
+                return None
+            try:
+                if compute_file_sha256(rmf) != s_sha:
+                    return None
+            except OSError:
+                return None
+    elif data.get("model_files_sha256") not in (None, []):
+        return None
+
+    # Kiểm tra optuna_study_path (JSON dict hợp lệ) & optuna_study_sha256.
+    has_study_key = "optuna_study_path" in data
+    raw_study_path = data.get("optuna_study_path")
+    if raw_study_path is not None and not isinstance(raw_study_path, (str, Path)):
+        return None
+    stored_study_sha = data.get("optuna_study_sha256")
+    has_nonempty_study = (
+        isinstance(raw_study_path, (str, Path)) and bool(str(raw_study_path).strip())
+    )
+    if require_optuna_study and not has_nonempty_study:
+        return None
+    if (
+        has_nonempty_study
+        or stored_study_sha is not None
+        or (has_study_key and raw_study_path is not None)
+    ):
+        if not has_nonempty_study:
+            return None
+        study_p = _resolve_artifact_path(raw_study_path, meta_path.parent)
+        if study_p is None or not study_p.is_file():
+            return None
+        try:
+            with study_p.open("r", encoding="utf-8") as fh:
+                study_obj = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(study_obj, dict):
+            return None
+        if not _is_valid_sha256_hex(stored_study_sha):
+            return None
+        try:
+            if compute_file_sha256(study_p) != stored_study_sha:
+                return None
+        except OSError:
             return None
 
     # Kiểm tra fingerprint các OOF đầu vào phụ thuộc (vd. E08 -> E10/E12/E13, các ứng viên E10).
@@ -8694,6 +11923,12 @@ def _try_load_cached_meta(
         if need_sz_check and not audit["compliant"]:
             return None
         data["oof_release_zero_audit"] = audit
+
+    # Luôn tính lại `min_pred`, `oof_mean` và `all_preds_finite` từ mảng OOF đã xác thực SHA-256
+    # (không tin mù quáng các giá trị có thể đã bị sửa trong JSON).
+    data["min_pred"] = float(np.min(oof_arr))
+    data["oof_mean"] = float(np.mean(oof_arr))
+    data["all_preds_finite"] = bool(np.isfinite(oof_arr).all())
 
     # PT02-L2-03 & PT02-L2-04: Luôn xác minh điểm lưu trong metadata khớp với OOF đã xác thực.
     # Khi `eval_context_sha256` thay đổi HOẶC điểm lưu trong metadata lệch OOF thật, tính lại
@@ -8788,6 +12023,16 @@ def _try_load_cached_meta(
             data["notes"] = _rebuild_rescored_notes(exp_key, data)
             if expected_eval_context_sha256 is not None:
                 data["eval_context_sha256"] = expected_eval_context_sha256
+            if (
+                "train_time_sec" in data
+                or "peak_ram_mb" in data
+                or isinstance(data.get("runtime_breakdown"), Mapping)
+            ):
+                data["resource_metrics_origin"] = "preserved_from_original_fit"
+                if isinstance(data.get("runtime_breakdown"), dict):
+                    data["runtime_breakdown"]["resource_metrics_origin"] = (
+                        "preserved_from_original_fit"
+                    )
             eval_rescored = True
     else:
         if eval_ctx_changed:
@@ -8844,6 +12089,9 @@ def _try_load_cached_meta(
                 return None
 
     data["_eval_rescored"] = eval_rescored
+    if isinstance(rescore_context, Mapping) and isinstance(rescore_context.get("cfg"), Mapping):
+        rc_thresholds = dict(rescore_context["cfg"].get("satisficing_thresholds") or {})
+        data["satisficing"] = _evaluate_satisficing_for_meta(data, rc_thresholds)
     data["oof_path"] = str(oof_p)
     data["meta_path"] = str(meta_path)
     if actual_oof_sha is not None:
@@ -8962,6 +12210,7 @@ def _resolve_verified_e00_reference(
     weight_window_days: int,
     paths: M5Paths | None = None,
     update_e00_artifacts: bool = False,
+    require_csv_sync: bool = False,
 ) -> dict[str, Any] | None:
     """PT02-L3-01: Xác minh provenance/OOF của E00 và chấm lại theo nhãn hiện hành nếu hợp lệ.
 
@@ -8981,6 +12230,8 @@ def _resolve_verified_e00_reference(
     if str(e00_data.get("exp_id")) != "E00":
         return None
     if e00_data.get("cv_protocol_version") != TEMPORAL_CV_PROTOCOL_VERSION:
+        return None
+    if e00_data.get("cache_artifact_contract_version") != CACHE_ARTIFACT_CONTRACT_VERSION:
         return None
     if e00_data.get("context_fingerprint_version") != CONTEXT_FINGERPRINT_VERSION:
         return None
@@ -9038,8 +12289,58 @@ def _resolve_verified_e00_reference(
     except ValueError:
         return None
 
+    # Xác minh toàn vẹn OOF fallback (s=28) bất cứ khi nào E00 khai báo fallback (chặn B10/B11).
+    has_fallback_contract = (
+        e00_data.get("fallback_seasonality") is not None
+        or "fallback_oof_path" in e00_data
+        or "fallback_oof_sha256" in e00_data
+        or e00_data.get("fallback_val_wrmsse_mean") is not None
+        or e00_data.get("fallback_val_wrmsse_std") is not None
+        or e00_data.get("fallback_fold_wrmsse") is not None
+    )
+    fb_rescored_tag = ""
+    fb_needs_update = False
+    if has_fallback_contract:
+        fb_oof_p = _resolve_artifact_path(e00_data.get("fallback_oof_path"), e00_meta_path.parent)
+        fb_stored_sha = e00_data.get("fallback_oof_sha256")
+        if (
+            fb_oof_p is None
+            or not _is_valid_sha256_hex(fb_stored_sha)
+            or compute_file_sha256(fb_oof_p) != fb_stored_sha
+        ):
+            return None
+        try:
+            fb_oof_arr = _validate_and_load_e01_oof(fb_oof_p, sales_mat, fold_splits)
+            fb_mean, fb_std, fb_folds, _ = _rescore_e01_details_from_oof(
+                oof_arr=fb_oof_arr,
+                evaluator=evaluator,
+                sales_mat=sales_mat,
+                price_mat=price_mat,
+                fold_splits=fold_splits,
+                weight_window_days=weight_window_days,
+                meta_path=e00_meta_path,
+            )
+        except ValueError:
+            return None
+        fb_needs_update = (
+            not _score_value_matches(e00_data.get("fallback_val_wrmsse_mean"), fb_mean)
+            or not _score_value_matches(e00_data.get("fallback_val_wrmsse_std"), fb_std)
+            or not isinstance(e00_data.get("fallback_fold_wrmsse"), list)
+            or len(e00_data["fallback_fold_wrmsse"]) != len(fb_folds)
+            or any(
+                not _score_value_matches(sf, af)
+                for sf, af in zip(e00_data["fallback_fold_wrmsse"], fb_folds)
+            )
+        )
+        fb_rescored_tag = f" WRMSSE={fb_mean:.6f}+/-{fb_std:.6f}"
+    else:
+        fb_mean = None
+        fb_std = None
+        fb_folds = None
+
     e00_needs_update = (
-        e00_data.get("eval_context_sha256") != expected_ctx["eval_context_sha256"]
+        fb_needs_update
+        or e00_data.get("eval_context_sha256") != expected_ctx["eval_context_sha256"]
         or not _score_value_matches(e00_data.get("val_wrmsse_mean"), e00_mean)
         or not _score_value_matches(e00_data.get("val_wrmsse_std"), e00_std)
         or not isinstance(e00_data.get("fold_wrmsse"), list)
@@ -9057,67 +12358,45 @@ def _resolve_verified_e00_reference(
         e00_data["fold_level_wrmsse"] = e00_levels
         e00_data["weight_window_days"] = int(weight_window_days)
         e00_data["eval_context_sha256"] = expected_ctx["eval_context_sha256"]
-        # Đồng bộ điểm fallback (s=28) nếu có OOF fallback hợp lệ; tránh giữ điểm cũ.
-        fb_rescored_tag = ""
-        fb_oof_p = _resolve_artifact_path(e00_data.get("fallback_oof_path"), e00_meta_path.parent)
-        fb_stored_sha = e00_data.get("fallback_oof_sha256")
         if (
-            fb_oof_p is not None
-            and _is_valid_sha256_hex(fb_stored_sha)
-            and compute_file_sha256(fb_oof_p) == fb_stored_sha
+            has_fallback_contract
+            and fb_mean is not None
+            and fb_std is not None
+            and fb_folds is not None
         ):
-            try:
-                fb_oof_arr = _validate_and_load_e01_oof(fb_oof_p, sales_mat, fold_splits)
-                fb_mean, fb_std, fb_folds, _ = _rescore_e01_details_from_oof(
-                    oof_arr=fb_oof_arr,
-                    evaluator=evaluator,
-                    sales_mat=sales_mat,
-                    price_mat=price_mat,
-                    fold_splits=fold_splits,
-                    weight_window_days=weight_window_days,
-                    meta_path=e00_meta_path,
-                )
-                e00_data["fallback_val_wrmsse_mean"] = fb_mean
-                e00_data["fallback_val_wrmsse_std"] = fb_std
-                e00_data["fallback_fold_wrmsse"] = fb_folds
-                fb_rescored_tag = f" WRMSSE={fb_mean:.6f}+/-{fb_std:.6f}"
-            except ValueError:
-                e00_data.pop("fallback_val_wrmsse_mean", None)
-                e00_data.pop("fallback_val_wrmsse_std", None)
-                e00_data.pop("fallback_fold_wrmsse", None)
-        else:
-            e00_data.pop("fallback_val_wrmsse_mean", None)
-            e00_data.pop("fallback_val_wrmsse_std", None)
-            e00_data.pop("fallback_fold_wrmsse", None)
-        if update_e00_artifacts and paths is not None:
-            try:
-                e00_meta_path.resolve().relative_to(paths.models_dir.resolve())
-                _atomic_write_json(
-                    e00_meta_path, _prepare_portable_meta_payload(e00_data, paths.root)
-                )
-            except ValueError:
-                pass
+            e00_data["fallback_val_wrmsse_mean"] = fb_mean
+            e00_data["fallback_val_wrmsse_std"] = fb_std
+            e00_data["fallback_fold_wrmsse"] = fb_folds
+
+    if update_e00_artifacts and paths is not None:
+        e00_inside_models = False
+        try:
+            e00_meta_path.resolve().relative_to(paths.models_dir.resolve())
+            e00_inside_models = True
+        except ValueError:
+            e00_inside_models = False
+
+        if e00_needs_update and e00_inside_models:
+            _atomic_write_json(
+                e00_meta_path, _prepare_portable_meta_payload(e00_data, paths.root)
+            )
+
+        if e00_inside_models:
             fb_s = e00_data.get("fallback_seasonality", 28)
             e00_notes = (
                 f"Tier-1 Non-ML Proxy (s={seasonality}); ref s={fb_s}{fb_rescored_tag}; "
                 f"folds={[round(v, 4) for v in e00_folds]}"
             )
-            e00_rec = ExperimentRecord(
-                exp_id="E00",
-                hypothesis=(
-                    f"San toi thieu Tier-1: lap chu ky {seasonality} ngay gan nhat "
-                    "(SeasonalNaiveBaseline tren 5 folds co dinh)"
-                ),
-                model_name=str(e00_data.get("model_name", f"seasonal_naive_{seasonality}")),
-                val_wrmsse_mean=e00_mean,
-                val_wrmsse_std=e00_std,
-                train_time_sec=float(e00_data.get("train_time_sec", 0.0)),
-                peak_ram_mb=float(e00_data.get("peak_ram_mb", 0.0)),
-                decision="baseline",
-                notes=e00_notes,
-            )
+            e00_payload_for_rec = dict(e00_data)
+            e00_payload_for_rec["notes"] = e00_notes
+            e00_payload_for_rec["decision"] = "baseline"
+            e00_rec = _build_experiment_record_from_meta("E00", e00_payload_for_rec)
             csv_path = paths.reports_dir / "experiments.csv"
-            if csv_path.is_file():
+            should_sync_csv = require_csv_sync or (
+                e00_data.get("log_to_csv") is not False
+                and (e00_needs_update or csv_path.is_file())
+            )
+            if should_sync_csv and not _csv_row_matches_record(csv_path, e00_rec):
                 log_experiment(
                     e00_rec,
                     csv_path,
@@ -9143,6 +12422,10 @@ def _resolve_baseline_e01_meta(
     weight_window_days: int = M5_FORECAST_HORIZON,
     *,
     require_cv_protocol_version: bool = False,
+    require_oof_fingerprint: bool = False,
+    expected_save_models: bool | None = None,
+    require_artifact_contract: bool = False,
+    require_csv_sync: bool = False,
     expected_model_name: str | None = None,
     expected_fit_context_sha256: str | None = None,
     expected_eval_context_sha256: str | None = None,
@@ -9190,11 +12473,25 @@ def _resolve_baseline_e01_meta(
             f"{TEMPORAL_CV_PROTOCOL_VERSION!r}. Refusing to mix legacy E01 baseline into "
             f"{TEMPORAL_CV_PROTOCOL_VERSION}."
         )
+    if (
+        require_artifact_contract
+        and data.get("cache_artifact_contract_version") != CACHE_ARTIFACT_CONTRACT_VERSION
+    ):
+        raise ValueError(
+            f"Incompatible E01 baseline at {meta_path}: "
+            f"cache_artifact_contract_version={data.get('cache_artifact_contract_version')!r} != "
+            f"{CACHE_ARTIFACT_CONTRACT_VERSION!r}."
+        )
 
     oof_p = _resolve_artifact_path(data.get("oof_path"), meta_path.parent)
 
-    # PT02-L1-10: Xác minh SHA-256 độc lập với `metric_version` trước khi quyết định chấm lại.
+    # PT02-L1-10 + PT04-L1-03: Xác minh SHA-256 độc lập với `metric_version` trước rescore.
     has_stored_sha = "oof_sha256" in data and data.get("oof_sha256") is not None
+    if require_oof_fingerprint and not has_stored_sha:
+        raise ValueError(
+            f"E01 OOF integrity check failed for {meta_path}: "
+            "missing required oof_sha256."
+        )
     if has_stored_sha:
         stored_sha = data.get("oof_sha256")
         if (
@@ -9206,6 +12503,83 @@ def _resolve_baseline_e01_meta(
                 f"E01 OOF integrity check failed for {meta_path}: "
                 "stored oof_sha256 is invalid or does not match the OOF file on disk."
             )
+
+    raw_model_files = data.get("model_files")
+    if expected_save_models is True:
+        if data.get("save_models") is not True:
+            raise ValueError(
+                f"E01 model artifact check failed at {meta_path}: "
+                f"save_models={data.get('save_models')!r} != True."
+            )
+    elif expected_save_models is False:
+        if data.get("save_models") not in (None, False) or raw_model_files not in (None, []):
+            raise ValueError(
+                f"E01 model artifact check failed at {meta_path}: "
+                "unexpected model artifacts when save_models=False is expected."
+            )
+
+    require_e01_models = (
+        expected_save_models is True
+        or data.get("save_models") is True
+        or (
+            raw_model_files is not None
+            and (not isinstance(raw_model_files, list) or len(raw_model_files) > 0)
+        )
+    )
+    if require_e01_models:
+        if not isinstance(raw_model_files, list):
+            raise ValueError(
+                f"E01 model artifact check failed at {meta_path}: "
+                f"model_files must be a list, got {type(raw_model_files).__name__}."
+            )
+        if expected_save_models is True or data.get("save_models") is True:
+            if len(raw_model_files) != len(fold_splits):
+                raise ValueError(
+                    f"E01 model artifact check failed at {meta_path}: "
+                    f"expected {len(fold_splits)} model_files, got {len(raw_model_files)}."
+                )
+        elif len(raw_model_files) == 0:
+            raise ValueError(
+                f"E01 model artifact check failed at {meta_path}: empty model_files."
+            )
+        resolved_mfs: list[Path] = []
+        for mf in raw_model_files:
+            if not isinstance(mf, (str, Path)):
+                raise ValueError(
+                    f"E01 model artifact check failed at {meta_path}: invalid model_file {mf!r}."
+                )
+            rmf = _resolve_artifact_path(mf, meta_path.parent)
+            if rmf is None or not rmf.is_file() or rmf.stat().st_size <= 0:
+                raise ValueError(
+                    f"E01 model artifact missing or empty at {meta_path}: {mf!r}."
+                )
+            resolved_mfs.append(rmf)
+        bind_ok, bind_reason = _validate_model_files_binding(
+            raw_model_files,
+            resolved_mfs,
+            exp_id="E01",
+            fold_splits=fold_splits,
+        )
+        if not bind_ok:
+            raise ValueError(
+                f"E01 model artifact binding check failed at {meta_path}: {bind_reason}."
+            )
+        stored_mf_shas = data.get("model_files_sha256")
+        if (
+            require_artifact_contract
+            or expected_save_models is True
+            or stored_mf_shas is not None
+        ):
+            if not isinstance(stored_mf_shas, list) or len(stored_mf_shas) != len(resolved_mfs):
+                raise ValueError(
+                    f"E01 model artifact check failed at {meta_path}: "
+                    "missing or length-mismatched model_files_sha256."
+                )
+            for rmf, s_sha in zip(resolved_mfs, stored_mf_shas):
+                if not _is_valid_sha256_hex(s_sha) or compute_file_sha256(rmf) != s_sha:
+                    raise ValueError(
+                        f"E01 model artifact SHA-256 mismatch at {meta_path} for {rmf}."
+                    )
 
     # PT02-L2-01: Xác minh nguồn gốc dự báo E01 xuyên suốt Stage 3 -> Stage 4.
     if expected_fit_context_sha256 is not None:
@@ -9226,6 +12600,9 @@ def _resolve_baseline_e01_meta(
         if has_stored_sha:
             assert oof_p is not None
             oof_arr = _validate_and_load_e01_oof(oof_p, sales_mat, fold_splits)
+            data["min_pred"] = float(np.min(oof_arr))
+            data["oof_mean"] = float(np.mean(oof_arr))
+            data["all_preds_finite"] = bool(np.isfinite(oof_arr).all())
             mean_val = _parse_valid_e01_wrmsse_score(data.get("val_wrmsse_mean"), meta_path)
             fold_scores_raw = data.get("fold_wrmsse")
             if fold_scores_raw is None:
@@ -9285,6 +12662,7 @@ def _resolve_baseline_e01_meta(
                 weight_window_days=weight_window_days,
                 paths=paths,
                 update_e00_artifacts=update_artifacts_on_rescore,
+                require_csv_sync=require_csv_sync,
             )
             if verified_e00 is not None:
                 desired_ref_exp_id: str | None = "E00"
@@ -9332,7 +12710,8 @@ def _resolve_baseline_e01_meta(
                 or old_dec != desired_decision
             )
 
-            if eval_ctx_changed or score_mismatch or ref_mismatch:
+            e01_changed = eval_ctx_changed or score_mismatch or ref_mismatch
+            if e01_changed:
                 data["fold_wrmsse"] = actual_folds
                 data["fold_level_wrmsse"] = actual_levels
                 data["val_wrmsse_mean"] = actual_mean
@@ -9340,6 +12719,16 @@ def _resolve_baseline_e01_meta(
                 data["weight_window_days"] = int(weight_window_days)
                 if expected_eval_context_sha256 is not None:
                     data["eval_context_sha256"] = expected_eval_context_sha256
+                if (
+                    "train_time_sec" in data
+                    or "peak_ram_mb" in data
+                    or isinstance(data.get("runtime_breakdown"), Mapping)
+                ):
+                    data["resource_metrics_origin"] = "preserved_from_original_fit"
+                    if isinstance(data.get("runtime_breakdown"), dict):
+                        data["runtime_breakdown"]["resource_metrics_origin"] = (
+                            "preserved_from_original_fit"
+                        )
                 data["reference_exp_id"] = desired_ref_exp_id
                 data["reference_wrmsse"] = desired_ref_wrmsse
                 data["delta_wrmsse"] = desired_delta
@@ -9363,33 +12752,26 @@ def _resolve_baseline_e01_meta(
                 )
                 data["notes"] = e01_notes
 
-                if update_artifacts_on_rescore and paths is not None:
-                    try:
-                        meta_path.resolve().relative_to(paths.models_dir.resolve())
-                        _atomic_write_json(
-                            meta_path, _prepare_portable_meta_payload(data, paths.root)
-                        )
-                    except ValueError:
-                        pass
-                    e01_rec = ExperimentRecord(
-                        exp_id="E01",
-                        hypothesis=(
-                            "Baseline ML Tier-2 dau tien (LightGBM Tweedie p=1.1, dac trung tinh + "
-                            "lich + gia co ban nhan qua tren 5 folds co dinh)"
-                        ),
-                        model_name=str(data.get("model_name", "lightgbm_tweedie")),
-                        val_wrmsse_mean=actual_mean,
-                        val_wrmsse_std=actual_std,
-                        train_time_sec=float(data.get("train_time_sec", 0.0)),
-                        peak_ram_mb=float(data.get("peak_ram_mb", 0.0)),
-                        decision=desired_decision,
-                        notes=e01_notes,
-                        reference_exp_id=desired_ref_exp_id,
-                        reference_wrmsse=desired_ref_wrmsse,
-                        delta_wrmsse=desired_delta,
+            if update_artifacts_on_rescore and paths is not None:
+                e01_inside_models = False
+                try:
+                    meta_path.resolve().relative_to(paths.models_dir.resolve())
+                    e01_inside_models = True
+                except ValueError:
+                    e01_inside_models = False
+
+                if e01_changed and e01_inside_models:
+                    _atomic_write_json(
+                        meta_path, _prepare_portable_meta_payload(data, paths.root)
                     )
+                if e01_inside_models:
+                    e01_rec = _build_experiment_record_from_meta("E01", data)
                     csv_path = paths.reports_dir / "experiments.csv"
-                    if eval_ctx_changed or csv_path.is_file():
+                    should_sync_csv = require_csv_sync or (
+                        data.get("log_to_csv") is not False
+                        and (e01_changed or csv_path.is_file())
+                    )
+                    if should_sync_csv and not _csv_row_matches_record(csv_path, e01_rec):
                         log_experiment(
                             e01_rec,
                             csv_path,
@@ -9404,6 +12786,9 @@ def _resolve_baseline_e01_meta(
                 "is unavailable for verification/rescoring."
             )
         oof_arr = _validate_and_load_e01_oof(oof_p, sales_mat, fold_splits)
+        data["min_pred"] = float(np.min(oof_arr))
+        data["oof_mean"] = float(np.mean(oof_arr))
+        data["all_preds_finite"] = bool(np.isfinite(oof_arr).all())
         actual_mean, actual_std, actual_folds, actual_levels = _rescore_e01_details_from_oof(
             oof_arr=oof_arr,
             evaluator=evaluator,
@@ -9469,6 +12854,9 @@ def _resolve_baseline_e01_meta(
             "and E01 OOF file is unavailable for rescoring."
         )
     oof_arr = _validate_and_load_e01_oof(oof_p, sales_mat, fold_splits)
+    data["min_pred"] = float(np.min(oof_arr))
+    data["oof_mean"] = float(np.mean(oof_arr))
+    data["all_preds_finite"] = bool(np.isfinite(oof_arr).all())
     actual_mean, actual_std, actual_folds, actual_levels = _rescore_e01_details_from_oof(
         oof_arr=oof_arr,
         evaluator=evaluator,
@@ -9537,6 +12925,10 @@ def _resolve_baseline_e01_wrmsse(
     weight_window_days: int = M5_FORECAST_HORIZON,
     *,
     require_cv_protocol_version: bool = False,
+    require_oof_fingerprint: bool = False,
+    expected_save_models: bool | None = None,
+    require_artifact_contract: bool = False,
+    require_csv_sync: bool = False,
     expected_model_name: str | None = None,
     expected_fit_context_sha256: str | None = None,
     expected_eval_context_sha256: str | None = None,
@@ -9552,6 +12944,10 @@ def _resolve_baseline_e01_wrmsse(
         fold_splits=fold_splits,
         weight_window_days=weight_window_days,
         require_cv_protocol_version=require_cv_protocol_version,
+        require_oof_fingerprint=require_oof_fingerprint,
+        expected_save_models=expected_save_models,
+        require_artifact_contract=require_artifact_contract,
+        require_csv_sync=require_csv_sync,
         expected_model_name=expected_model_name,
         expected_fit_context_sha256=expected_fit_context_sha256,
         expected_eval_context_sha256=expected_eval_context_sha256,
@@ -9626,7 +13022,7 @@ def run_stage4_suite(
     (`E06..E09`) đều được lưu trong `models/` để phục vụ `E10`.
     """
     resolved_paths = paths if paths is not None else M5Paths.from_root()
-    cfg = _resolve_stage4_config(config, resolved_paths)
+    cfg = _normalize_stage4_config(_resolve_stage4_config(config, resolved_paths))
     resolved_paths = _apply_config_paths(resolved_paths, cfg, explicit_override=config)
 
     seed = int((cfg.get("project") or {}).get("seed", DEFAULT_SEED))
@@ -9635,48 +13031,80 @@ def run_stage4_suite(
     valid_end_day = _validate_valid_end_day(
         int(cfg.get("data", {}).get("valid_end_day", STAGE2_MAX_VALID_DAY))
     )
-    calendar_df, prices_df, sales_val_df = load_stage2_raw_tables(
-        raw_dir=resolved_paths.raw_data_dir,
-        valid_end_day=valid_end_day,
-    )
-
-    folds_filename = str(cfg.get("cv", {}).get("folds_filename", "folds.csv"))
-    folds_path = resolved_paths.processed_data_dir / folds_filename
-    if not folds_path.is_file():
-        raise FileNotFoundError(
-            f"Locked folds file not found at {folds_path}. Run Stage 3 data preparation first."
+    prep_ram_tracker = PeakRamTracker(include_os_peak=False)
+    prep_t0 = time.perf_counter()
+    try:
+        calendar_df, prices_df, sales_val_df = load_stage2_raw_tables(
+            raw_dir=resolved_paths.raw_data_dir,
+            valid_end_day=valid_end_day,
         )
-    embargo_days = int(cfg.get("cv", {}).get("embargo_days", 0))
-    folds_df = validate_locked_folds_frame(
-        pd.read_csv(folds_path),
-        valid_end_day=valid_end_day,
-        embargo_days=embargo_days,
+
+        folds_filename = str(cfg.get("cv", {}).get("folds_filename", "folds.csv"))
+        folds_path = resolved_paths.processed_data_dir / folds_filename
+        if not folds_path.is_file():
+            raise FileNotFoundError(
+                f"Locked folds file not found at {folds_path}. Run Stage 3 data preparation first."
+            )
+        cv_cfg = cfg.get("cv") or {}
+        embargo_days = _resolve_cv_embargo_days(cfg)
+        folds_df = validate_locked_folds_frame(
+            pd.read_csv(folds_path),
+            valid_end_day=valid_end_day,
+            embargo_days=embargo_days,
+        )
+
+        day_cols, d_nums = _extract_sorted_day_columns(sales_val_df, valid_end_day=valid_end_day)
+        day_to_col = {int(d): idx for idx, d in enumerate(d_nums)}
+        fold_splits = _extract_fold_splits(folds_df, day_to_col)
+
+        s4_cfg = cfg.get("stage4") or {}
+        feat_cfg = s4_cfg.get("features") or {}
+        raw_lags = feat_cfg.get("lags", DEFAULT_LAGS)
+        raw_min_lag = feat_cfg.get("min_lag", M5_FORECAST_HORIZON)
+        raw_horizon = cv_cfg.get("horizon")
+        required_min_lag = validate_direct_forecast_lag_bounds(
+            raw_lags,
+            raw_min_lag,
+            fold_splits=fold_splits,
+            d_nums=d_nums,
+            horizon=raw_horizon,
+            embargo_days=embargo_days,
+        )
+
+        sales_mat = sales_val_df[day_cols].to_numpy(dtype=np.float32)
+        price_mat = build_price_matrix(sales_val_df, calendar_df, prices_df, day_cols)
+        evaluator = M5HierarchyMatrixEvaluator(sales_val_df)
+
+        store = Stage4FeatureStore(
+            sales_val_df=sales_val_df,
+            calendar_df=calendar_df,
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            day_cols=day_cols,
+            lags=tuple(int(x) for x in raw_lags),
+            min_lag=int(raw_min_lag),
+            rolling_windows=tuple(
+                int(w) for w in feat_cfg.get("rolling_windows", DEFAULT_ROLLING_WINDOWS)
+            ),
+            te_smoothing=float(feat_cfg.get("te_smoothing", 10.0)),
+            event_dist_cap=float(feat_cfg.get("event_dist_cap", 30.0)),
+            required_min_lag=required_min_lag,
+        )
+        prep_ram_tracker.sample()
+    finally:
+        prep_ram_tracker.stop()
+
+    shared_prep_time_sec = float(time.perf_counter() - prep_t0)
+    shared_prep_peak_ram_mb: float | None = (
+        float(prep_ram_tracker.peak_mb)
+        if (
+            prep_ram_tracker.ram_status == "measured"
+            and prep_ram_tracker.peak_mb is not None
+            and prep_ram_tracker.peak_mb > 0.0
+        )
+        else None
     )
-
-    day_cols, d_nums = _extract_sorted_day_columns(sales_val_df, valid_end_day=valid_end_day)
-    day_to_col = {int(d): idx for idx, d in enumerate(d_nums)}
-    fold_splits = _extract_fold_splits(folds_df, day_to_col)
-
-    sales_mat = sales_val_df[day_cols].to_numpy(dtype=np.float32)
-    price_mat = build_price_matrix(sales_val_df, calendar_df, prices_df, day_cols)
-    evaluator = M5HierarchyMatrixEvaluator(sales_val_df)
-
-    s4_cfg = cfg.get("stage4", {})
-    feat_cfg = s4_cfg.get("features", {})
-    store = Stage4FeatureStore(
-        sales_val_df=sales_val_df,
-        calendar_df=calendar_df,
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        day_cols=day_cols,
-        lags=tuple(int(x) for x in feat_cfg.get("lags", DEFAULT_LAGS)),
-        min_lag=int(feat_cfg.get("min_lag", M5_FORECAST_HORIZON)),
-        rolling_windows=tuple(
-            int(w) for w in feat_cfg.get("rolling_windows", DEFAULT_ROLLING_WINDOWS)
-        ),
-        te_smoothing=float(feat_cfg.get("te_smoothing", 10.0)),
-        event_dist_cap=float(feat_cfg.get("event_dist_cap", 30.0)),
-    )
+    shared_prep_ram_status = prep_ram_tracker.ram_status
 
     # Đọc mốc WRMSSE của E01 đồng bộ phiên bản công thức & giao thức CV làm điểm neo cho E02.
     # Tuyệt đối không âm thầm rơi về E01 legacy ở thư mục v1 hay dùng `+inf` khi thiếu E01.
@@ -9726,6 +13154,10 @@ def run_stage4_suite(
         fold_splits=fold_splits,
         weight_window_days=weight_window_days,
         require_cv_protocol_version=True,
+        require_oof_fingerprint=True,
+        require_artifact_contract=True,
+        expected_save_models=True,
+        require_csv_sync=True,
         expected_model_name=e01_model_name,
         expected_fit_context_sha256=e01_ctx_fps["fit_context_sha256"],
         expected_eval_context_sha256=e01_ctx_fps["eval_context_sha256"],
@@ -9818,6 +13250,9 @@ def run_stage4_suite(
     else:
         downstream_lgb_base_params.pop("tweedie_variance_power", None)
 
+    if "optuna" in s4_cfg or "E09" in selected:
+        _validate_optuna_bagging_space(s4_cfg.get("optuna"), downstream_lgb_base_params)
+
     store_feat_cfg = {
         "lags": list(store.lags),
         "min_lag": int(store.min_lag),
@@ -9827,6 +13262,7 @@ def run_stage4_suite(
     }
 
     results: dict[str, Any] = {}
+    cached_exp_ids: set[str] = set()
     invalid_cached_meta: dict[str, Path] = {}
     best_lgbm_wrmsse = float(e01_wrmsse)
     best_single_wrmsse = float(e01_wrmsse)
@@ -9894,70 +13330,71 @@ def run_stage4_suite(
         *,
         reference_exp_id: str | None,
         reference_wrmsse: float | None,
+        log_to_csv: bool = True,
     ) -> dict[str, Any]:
-        """PT02-L1-12 & PT02-L2-05: Luôn tính lại `delta` & `decision` theo đối chứng hiện tại."""
+        """PT02-L1-12, PT02-L2-05 & PT04-L1-05: Tính lại delta/decision & đồng bộ CSV."""
         eval_rescored = bool(cached.pop("_eval_rescored", False))
-        if reference_wrmsse is None:
-            return cached
-        ref_val = _validate_reference_wrmsse(reference_wrmsse, exp_id, reference_exp_id)
-        cand_val = float(cached["val_wrmsse_mean"])
-        new_delta = cand_val - ref_val
-        new_decision: Literal["keep", "discard"] = "keep" if new_delta < 0.0 else "discard"
+        meta_p_str = cached.get("meta_path")
+        meta_inside_models = False
+        if meta_p_str:
+            try:
+                Path(meta_p_str).resolve().relative_to(resolved_paths.models_dir.resolve())
+                meta_inside_models = True
+            except ValueError:
+                meta_inside_models = False
+        else:
+            meta_inside_models = True
 
-        old_ref_id = cached.get("reference_exp_id")
-        old_ref_val = cached.get("reference_wrmsse")
-        old_dec = cached.get("decision")
-        old_delta = cached.get("delta_wrmsse")
+        if reference_wrmsse is not None:
+            ref_val = _validate_reference_wrmsse(reference_wrmsse, exp_id, reference_exp_id)
+            cand_val = float(cached["val_wrmsse_mean"])
+            new_delta = cand_val - ref_val
+            new_decision: Literal["keep", "discard"] = "keep" if new_delta < 0.0 else "discard"
 
-        ref_changed = (
-            eval_rescored
-            or old_ref_id != reference_exp_id
-            or not is_valid_finite_nonneg_number(old_ref_val)
-            or abs(float(old_ref_val) - ref_val) > 1e-12
-            or old_dec != new_decision
-            or old_delta is None
-            or abs(float(old_delta) - new_delta) > 1e-12
-        )
-        if ref_changed:
-            cached["reference_exp_id"] = reference_exp_id
-            cached["reference_wrmsse"] = float(ref_val)
-            cached["delta_wrmsse"] = float(new_delta)
-            cached["decision"] = new_decision
-            if exp_id == "E10":
-                cached["best_single_wrmsse"] = float(ref_val)
-            cached["notes"] = _rebuild_rescored_notes(exp_id, cached)
+            old_ref_id = cached.get("reference_exp_id")
+            old_ref_val = cached.get("reference_wrmsse")
+            old_dec = cached.get("decision")
+            old_delta = cached.get("delta_wrmsse")
 
-            meta_p_str = cached.get("meta_path")
-            if meta_p_str:
-                meta_p = Path(meta_p_str)
-                # Chỉ cập nhật trong `resolved_paths.models_dir` hiện tại, không chạm v1/v2.
-                try:
-                    meta_p.resolve().relative_to(resolved_paths.models_dir.resolve())
+            ref_changed = (
+                eval_rescored
+                or old_ref_id != reference_exp_id
+                or not is_valid_finite_nonneg_number(old_ref_val)
+                or abs(float(old_ref_val) - ref_val) > 1e-12
+                or old_dec != new_decision
+                or old_delta is None
+                or abs(float(old_delta) - new_delta) > 1e-12
+            )
+            if ref_changed:
+                cached["reference_exp_id"] = reference_exp_id
+                cached["reference_wrmsse"] = float(ref_val)
+                cached["delta_wrmsse"] = float(new_delta)
+                cached["decision"] = new_decision
+                if exp_id == "E10":
+                    cached["best_single_wrmsse"] = float(ref_val)
+                cached["notes"] = _rebuild_rescored_notes(exp_id, cached)
+
+                if meta_p_str and meta_inside_models:
                     _atomic_write_json(
-                        meta_p, _prepare_portable_meta_payload(cached, resolved_paths.root)
+                        Path(meta_p_str),
+                        _prepare_portable_meta_payload(cached, resolved_paths.root),
                     )
-                except ValueError:
-                    pass
-            record = ExperimentRecord(
-                exp_id=exp_id,
-                hypothesis=str(cached.get("hypothesis", "")),
-                model_name=str(cached.get("model_name", "")),
-                val_wrmsse_mean=cand_val,
-                val_wrmsse_std=float(cached.get("val_wrmsse_std", 0.0)),
-                train_time_sec=float(cached.get("train_time_sec", 0.0)),
-                peak_ram_mb=float(cached.get("peak_ram_mb", 0.0)),
-                decision=new_decision,
-                notes=str(cached.get("notes", "")),
-                reference_exp_id=str(reference_exp_id) if reference_exp_id is not None else None,
-                reference_wrmsse=float(ref_val),
-                delta_wrmsse=float(new_delta),
+        elif eval_rescored and meta_p_str and meta_inside_models:
+            _atomic_write_json(
+                Path(meta_p_str),
+                _prepare_portable_meta_payload(cached, resolved_paths.root),
             )
-            log_experiment(
-                record,
-                resolved_paths.reports_dir / "experiments.csv",
-                use_mlflow=False,
-                replace_existing=True,
-            )
+
+        if log_to_csv and meta_inside_models:
+            record = _build_experiment_record_from_meta(exp_id, cached)
+            csv_path = resolved_paths.reports_dir / "experiments.csv"
+            if not _csv_row_matches_record(csv_path, record):
+                log_experiment(
+                    record,
+                    csv_path,
+                    use_mlflow=False,
+                    replace_existing=True,
+                )
         return cached
 
     def _build_ctx_fps(
@@ -10045,6 +13482,9 @@ def run_stage4_suite(
                 expected_input_fingerprints=expected_input_fingerprints,
                 expected_candidate_names=expected_candidate_names,
                 require_raw_oof_fingerprint=require_raw_oof_fingerprint,
+                require_optuna_study=(exp_id == "E09"),
+                expected_save_models=(False if exp_id in {"E10", "E12"} else True),
+                require_artifact_contract=True,
                 expected_exp_id=exp_id,
                 expected_model_name=model_name,
                 expected_fit_context_sha256=(
@@ -10074,7 +13514,9 @@ def run_stage4_suite(
                 cached,
                 reference_exp_id=reference_exp_id,
                 reference_wrmsse=reference_wrmsse,
+                log_to_csv=True,
             )
+            cached_exp_ids.add(exp_id)
             print(
                 f"[{exp_id}] Loaded cached result: WRMSSE={cached['val_wrmsse_mean']:.4f} "
                 f"({cached['decision']})",
@@ -10089,12 +13531,22 @@ def run_stage4_suite(
             _cleanup_checkpoint_dir(_fold_checkpoint_dir(resolved_paths, exp_id, model_name))
             ckpt_root = resolved_paths.models_dir / ".checkpoints"
             if ckpt_root.is_dir():
-                for db_p in ckpt_root.glob(f"{slug}_optuna*.db"):
-                    try:
-                        db_p.unlink()
-                    except OSError:
-                        pass
+                for db_p in sorted(ckpt_root.glob(f"{slug}_optuna*.db")):
+                    _unlink_optuna_db_and_sidecars(
+                        db_p,
+                        fold_id=-1,
+                        study_name=f"{slug}_force_cleanup",
+                    )
+                for suffix in ("-wal", "-shm", "-journal"):
+                    for sc_p in sorted(ckpt_root.glob(f"{slug}_optuna*.db{suffix}")):
+                        try:
+                            sc_p.unlink(missing_ok=True)
+                        except OSError as exc:
+                            raise RuntimeError(
+                                f"[{exp_id}] Failed to clean orphaned Optuna sidecar {sc_p}: {exc}"
+                            ) from exc
         out = runner()
+        cached_exp_ids.discard(exp_id)
         invalid_cached_meta.pop(exp_id, None)
         return out
 
@@ -10501,8 +13953,10 @@ def run_stage4_suite(
 
     # --- E09: Tinh chỉnh siêu tham số Optuna (LightGBM, TPESampler(seed=42)) ---
     if "E09" in selected:
+        _validate_optuna_bagging_space(s4_cfg.get("optuna"), downstream_lgb_base_params)
         _require_prereqs("E09", ("E02", "E03", "E04", "E05", *e06_variant_ids))
     if "E09" in selected or _prereqs_satisfied(("E02", "E03", "E04", "E05", *e06_variant_ids)):
+        _validate_optuna_bagging_space(s4_cfg.get("optuna"), downstream_lgb_base_params)
         e09_ctx = _build_ctx_fps(
             "E09",
             "lightgbm_tuned",
@@ -10645,7 +14099,9 @@ def run_stage4_suite(
         e10_ref_wrmsse, e10_ref_id = best_single_wrmsse, best_single_exp_id
 
         def _run_e10() -> dict[str, Any]:
-            candidate_oofs = {k: np.load(p) for k, p in candidate_oof_paths.items()}
+            candidate_oofs = {
+                k: np.load(p, allow_pickle=False) for k, p in candidate_oof_paths.items()
+            }
             return run_e10_oof_blend_and_reconciliation(
                 candidate_oofs=candidate_oofs,
                 sales_val_df=sales_val_df,
@@ -10680,7 +14136,7 @@ def run_stage4_suite(
     e00_oof_for_cs: np.ndarray | None = None
     e00_oof_path = resolved_paths.models_dir / "oof_e00_seasonal_naive_7.npy"
     if e00_oof_path.is_file() and ("E11" in selected or "E11-DIR" in selected):
-        e00_oof_for_cs = np.load(e00_oof_path)
+        e00_oof_for_cs = np.load(e00_oof_path, allow_pickle=False)
 
     if "E11" in selected:
         _require_prereqs("E11", ("E08",))
@@ -10775,6 +14231,51 @@ def run_stage4_suite(
             reference_wrmsse=e11_dir_ref,
         )
         if e11_dir_res is not None:
+            if (
+                "E11-DIR" in cached_exp_ids
+                and e11_dir_res.get("dir_diagnostics") is None
+                and e11_dir_res.get("save_models") is True
+            ):
+                e11_dir_oof_p = _resolve_artifact_path(
+                    e11_dir_res.get("oof_path"),
+                    resolved_paths.models_dir,
+                )
+                if e11_dir_oof_p is not None and e11_dir_oof_p.is_file():
+                    e11_dir_oof_arr = np.load(e11_dir_oof_p, allow_pickle=False)
+                    dir_diag_cfg = dict(s4_cfg.get("dir_diagnostics", {}))
+                    e11_dir_res["dir_diagnostics"] = compute_e11_dir_diagnostics(
+                        exp_id="E11-DIR",
+                        meta=e11_dir_res,
+                        store=store,
+                        spec=E11_SPEC,
+                        fold_splits=fold_splits,
+                        oof_arr=e11_dir_oof_arr,
+                        price_mat=price_mat,
+                        folds=dir_diag_cfg.get("folds"),
+                        sampling_mode=str(dir_diag_cfg.get("sampling_mode", "full_eligible")),
+                        sample_size=dir_diag_cfg.get("sample_size"),
+                        seed=seed,
+                        price_cut_factor=float(dir_diag_cfg.get("price_cut_factor", 0.8)),
+                        oof_parity_tol=float(dir_diag_cfg.get("oof_parity_tol", 1e-4)),
+                        tie_tol=float(dir_diag_cfg.get("tie_tol", 0.0)),
+                        selective_monotone_cols=sel_mono_cols,
+                        enforce_release_zero_mask=True,
+                        models_dir=resolved_paths.models_dir,
+                    )
+                    e11_dir_res["notes"] = _rebuild_rescored_notes("E11-DIR", e11_dir_res)
+                    e11_dir_meta_p = e11_dir_res.get("meta_path")
+                    if e11_dir_meta_p:
+                        _atomic_write_json(
+                            Path(e11_dir_meta_p),
+                            _prepare_portable_meta_payload(e11_dir_res, resolved_paths.root),
+                        )
+                    e11_dir_rec = _build_experiment_record_from_meta("E11-DIR", e11_dir_res)
+                    log_experiment(
+                        e11_dir_rec,
+                        resolved_paths.reports_dir / "experiments.csv",
+                        use_mlflow=False,
+                        replace_existing=True,
+                    )
             results["E11-DIR"] = e11_dir_res
             _update_best_single("E11-DIR", e11_dir_res["val_wrmsse_mean"], e11_dir_res)
 
@@ -10796,12 +14297,13 @@ def run_stage4_suite(
     e11_e13_section = s4_cfg.get("e11_e13", {})
 
     if "E12" in selected or (_prereqs_satisfied(("E08",)) and e08_oof_p_for_l9 is not None):
+        e12_l9_lgbm_canon = _canonicalize_lgb_bagging_cfg(e11_e13_section.get("l9_lgbm"))
         e12_ctx = _build_ctx_fps(
             "E12",
             "l9_lightgbm_reconciled",
             model_config={
                 "l9_dataset": dict(e11_e13_section.get("l9_dataset", {})),
-                "l9_lgbm": dict(e11_e13_section.get("l9_lgbm", {})),
+                "l9_lgbm": e12_l9_lgbm_canon,
                 "event_dist_cap": float(feat_cfg.get("event_dist_cap", 30.0)),
             },
             dependency_fingerprints=l9_expected_inputs,
@@ -10817,7 +14319,7 @@ def run_stage4_suite(
                 raise FileNotFoundError(
                     f"Cannot run E12: E08 OOF file not found in {resolved_paths.models_dir}."
                 )
-            e08_oof_arr = np.load(e08_oof_p_for_l9)
+            e08_oof_arr = np.load(e08_oof_p_for_l9, allow_pickle=False)
             return run_e12_l9_reconciliation(
                 base_oof=e08_oof_arr,
                 sales_val_df=sales_val_df,
@@ -10877,7 +14379,7 @@ def run_stage4_suite(
                 raise FileNotFoundError(
                     f"Cannot run E13: E08 OOF file not found in {resolved_paths.models_dir}."
                 )
-            e08_oof_arr = np.load(e08_oof_p_for_l9)
+            e08_oof_arr = np.load(e08_oof_p_for_l9, allow_pickle=False)
             return run_e13_mlp_l9_reconciliation(
                 base_oof=e08_oof_arr,
                 sales_val_df=sales_val_df,
@@ -10912,6 +14414,111 @@ def run_stage4_suite(
         if e13_res is not None:
             results["E13"] = e13_res
 
+    ens_cfg_for_rb = s4_cfg.get("ensemble", {})
+    if "candidate_exp_ids" in ens_cfg_for_rb and isinstance(
+        ens_cfg_for_rb.get("candidate_exp_ids"), (list, tuple)
+    ):
+        configured_e10_cands: list[str] | None = list(
+            dict.fromkeys(
+                str(c).strip()
+                for c in ens_cfg_for_rb["candidate_exp_ids"]
+                if str(c).strip()
+            )
+        )
+    elif "candidate_exp_ids" not in ens_cfg_for_rb:
+        configured_e10_cands = list(DEFAULT_E10_CANDIDATE_EXP_IDS)
+    else:
+        configured_e10_cands = None
+
+    thresholds = dict(cfg.get("satisficing_thresholds") or {})
+    e00_oof_for_eligibility: np.ndarray | None = None
+    e00_oof_elig_p = resolved_paths.models_dir / "oof_e00_seasonal_naive_7.npy"
+    expected_oof_shape = (
+        len(fold_splits),
+        int(sales_mat.shape[0]),
+        len(fold_splits[0]["val_idx"]),
+    )
+    if e00_oof_elig_p.is_file():
+        try:
+            loaded_e00_elig = np.load(e00_oof_elig_p, allow_pickle=False)
+            if loaded_e00_elig.shape == expected_oof_shape:
+                e00_oof_for_eligibility = loaded_e00_elig
+        except Exception:
+            e00_oof_for_eligibility = None
+
+    eligible_exp_ids: list[str] = []
+    eligibility_summary: dict[str, dict[str, Any]] = {}
+    best_eligible_exp_id: str | None = None
+    best_eligible_wrmsse: float | None = None
+    for eid, exp_res in results.items():
+        if not isinstance(exp_res, dict):
+            continue
+        was_cached = eid in cached_exp_ids
+        if not was_cached:
+            rb = compute_experiment_runtime_breakdown(
+                eid,
+                exp_res,
+                results,
+                shared_prep_time_sec=shared_prep_time_sec,
+                shared_prep_warm=True,
+                configured_candidate_exp_ids=configured_e10_cands,
+                resource_metrics_origin="measured_in_run",
+            )
+            exp_res["runtime_breakdown"] = rb
+            exp_res["resource_metrics_origin"] = "measured_in_run"
+            meta_p_str = exp_res.get("meta_path")
+            if meta_p_str:
+                try:
+                    meta_p_resolved = Path(meta_p_str).resolve()
+                    meta_p_resolved.relative_to(resolved_paths.models_dir.resolve())
+                    _atomic_write_json(
+                        meta_p_resolved,
+                        _prepare_portable_meta_payload(exp_res, resolved_paths.root),
+                    )
+                except ValueError:
+                    pass
+        else:
+            exp_res["resource_metrics_origin"] = "preserved_from_original_fit"
+            if isinstance(exp_res.get("runtime_breakdown"), dict):
+                exp_res["runtime_breakdown"]["resource_metrics_origin"] = (
+                    "preserved_from_original_fit"
+                )
+            else:
+                exp_res["runtime_breakdown"] = compute_experiment_runtime_breakdown(
+                    eid,
+                    exp_res,
+                    results,
+                    shared_prep_time_sec=None,
+                    shared_prep_warm=False,
+                    configured_candidate_exp_ids=configured_e10_cands,
+                    resource_metrics_origin="preserved_from_original_fit",
+                )
+        elig = _assess_experiment_eligibility(
+            eid,
+            exp_res,
+            thresholds,
+            baseline_oof=e00_oof_for_eligibility,
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            day_wm_yr_wk=store.day_wm_yr_wk,
+            fold_splits=fold_splits,
+            models_dir=resolved_paths.models_dir,
+        )
+        w_val = exp_res.get("val_wrmsse_mean")
+        eligibility_summary[eid] = {
+            "model_eligibility": elig["model_eligibility"],
+            "statuses": dict(elig["statuses"]),
+            "serving_artifact_mode": elig["serving_artifact_mode"],
+            "val_wrmsse_mean": (float(w_val) if is_valid_finite_nonneg_number(w_val) else None),
+        }
+        if elig["model_eligibility"] == "ELIGIBLE":
+            eligible_exp_ids.append(eid)
+            if is_valid_finite_nonneg_number(w_val):
+                wf = float(w_val)
+                if best_eligible_wrmsse is None or wf < best_eligible_wrmsse:
+                    best_eligible_wrmsse = wf
+                    best_eligible_exp_id = eid
+
     return {
         "experiments": results,
         "final_feature_spec": asdict(downstream_spec),
@@ -10919,11 +14526,20 @@ def run_stage4_suite(
         "best_lgbm_wrmsse": float(best_lgbm_wrmsse),
         "best_single_exp_id": best_single_exp_id,
         "best_single_wrmsse": float(best_single_wrmsse),
+        "best_eligible_exp_id": best_eligible_exp_id,
+        "best_eligible_wrmsse": best_eligible_wrmsse,
+        "eligible_exp_ids": eligible_exp_ids,
+        "eligibility_summary": eligibility_summary,
         "best_objective": best_objective,
         "best_tweedie_power": best_tweedie_power,
         "downstream_objective": downstream_objective,
         "downstream_tweedie_power": downstream_tweedie_power,
         "stage4_selection_protocol_version": STAGE4_SELECTION_PROTOCOL_VERSION,
+        "shared_prep_time_sec": shared_prep_time_sec,
+        "shared_prep_peak_ram_mb": shared_prep_peak_ram_mb,
+        "shared_prep_ram_status": shared_prep_ram_status,
+        "ram_unit": "MiB",
+        "ram_measurement_scope": "shared_process_tree_rss",
     }
 
 
@@ -10989,7 +14605,7 @@ def migrate_v2_metadata_integrity(
         )
         folds_filename = str(cfg.get("cv", {}).get("folds_filename", "folds.csv"))
         folds_path = resolved_paths.processed_data_dir / folds_filename
-        embargo_days = int(cfg.get("cv", {}).get("embargo_days", 0))
+        embargo_days = _resolve_cv_embargo_days(cfg)
         folds_df = validate_locked_folds_frame(
             pd.read_csv(folds_path),
             valid_end_day=valid_end_day,
@@ -11140,7 +14756,7 @@ def migrate_v2_metadata_integrity(
             fb_p = _resolve_artifact_path(orig_payload.get("fallback_oof_path"), mp.parent)
             if fb_p is None:
                 raise FileNotFoundError(f"[E00] Fallback OOF file not found: {orig_payload}")
-            fb_arr = np.load(fb_p)
+            fb_arr = np.load(fb_p, allow_pickle=False)
             if fb_arr.ndim != 3 or not np.isfinite(fb_arr).all() or float(np.min(fb_arr)) < 0.0:
                 raise ValueError(
                     "[E00] Fallback OOF is invalid or has negative/non-finite cells"
@@ -11196,11 +14812,11 @@ def migrate_v2_metadata_integrity(
                     )
                 cand_fps[cname] = oof_sha_by_id[cid]
                 if verify_scores:
-                    cand_arrays.append(np.load(oof_paths_by_id[cid]))
+                    cand_arrays.append(np.load(oof_paths_by_id[cid], allow_pickle=False))
             if verify_scores:
                 assert sales_val_df is not None and price_mat is not None
                 assert fold_splits is not None
-                e10_stored = np.load(oof_paths_by_id["E10"])
+                e10_stored = np.load(oof_paths_by_id["E10"], allow_pickle=False)
                 lofo_w = orig_payload.get("lofo_weights_per_fold") or []
                 lofo_scales = orig_payload.get("lofo_cat_scales_per_fold") or []
                 if len(lofo_w) != len(fold_splits):
@@ -11253,11 +14869,11 @@ def migrate_v2_metadata_integrity(
             raw_sha = compute_file_sha256(raw_p)
             if verify_scores:
                 assert group_codes is not None and price_val_masks is not None
-                e08_arr = np.load(oof_paths_by_id["E08"])
-                raw_arr = np.load(raw_p)
+                e08_arr = np.load(oof_paths_by_id["E08"], allow_pickle=False)
+                raw_arr = np.load(raw_p, allow_pickle=False)
                 if not np.isfinite(raw_arr).all():
                     raise ValueError(f"[{exp_id}] Raw L9 OOF contains non-finite values: {raw_p}")
-                rec_stored = np.load(oof_paths_by_id[exp_id])
+                rec_stored = np.load(oof_paths_by_id[exp_id], allow_pickle=False)
                 lams = [float(v) for v in orig_payload.get("nested_lofo_lambdas_e08", [])]
                 cbounds = orig_payload.get("clip_bounds", [0.75, 1.25])
                 clip_tuple = (float(cbounds[0]), float(cbounds[1]))
@@ -11327,21 +14943,67 @@ def _mean_level_scores(meta: dict[str, Any]) -> list[float]:
     ]
 
 
+def _infer_device_label(meta: Mapping[str, Any]) -> str:
+    """Suy luận nhãn phần cứng (`GPU` hoặc `CPU`) động từ metadata thí nghiệm."""
+    candidates = [
+        meta.get("device"),
+        meta.get("used_task_type"),
+    ]
+    for param_key in ("xgboost_params", "lgb_params", "params"):
+        sub = meta.get(param_key)
+        if isinstance(sub, Mapping):
+            candidates.append(sub.get("device"))
+            candidates.append(sub.get("task_type"))
+    for val in candidates:
+        if val is None:
+            continue
+        s = str(val).strip().lower()
+        if any(tok in s for tok in ("cuda", "gpu")):
+            return "GPU"
+    return "CPU"
+
+
+def _format_e10_runtime_title_tag(meta_by_id: Mapping[str, Mapping[str, Any]]) -> str:
+    """Tạo chuỗi nhãn thời gian cho E10 phân biệt rõ tổng dẫn xuất CV-repro và wall-clock bước."""
+    e10 = meta_by_id.get("E10")
+    if not isinstance(e10, Mapping):
+        return "E10 CV-repro=N/A"
+    rb = e10.get("runtime_breakdown")
+    cv_repro = (
+        _parse_valid_nonneg_float(rb.get("cv_reproduction_runtime_sec"))
+        if isinstance(rb, Mapping)
+        else None
+    )
+    step_rt = (
+        _parse_valid_nonneg_float(rb.get("measured_step_wall_clock_sec"))
+        if isinstance(rb, Mapping)
+        else None
+    )
+    if step_rt is None:
+        step_rt = _parse_valid_nonneg_float(e10.get("train_time_sec"))
+    if cv_repro is not None and step_rt is not None:
+        return f"E10 CV-repro (derived sum)={cv_repro / 60.0:.1f}m | step={step_rt / 60.0:.1f}m"
+    if cv_repro is not None:
+        return f"E10 CV-repro (derived sum)={cv_repro / 60.0:.1f}m"
+    if step_rt is not None:
+        return f"E10 step={step_rt / 60.0:.1f}m | CV-repro=N/A"
+    return "E10 CV-repro=N/A"
+
+
 def generate_stage3_4_figures(
     paths: M5Paths | None = None,
     output_dir: Path | None = None,
     dpi: int = 300,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
-    """Tái tạo trọn bộ biểu đồ Giai đoạn 3–4 (300 DPI) từ các artifact TV2 đã lưu.
+    """Tái tạo bộ biểu đồ Giai đoạn 3–4 (300 DPI) từ các artifact TV2 theo cấu hình đang kích hoạt.
 
-    - Khi `paths=None` (mặc định), tự động nạp cấu hình để dùng đúng kho v2
-      (`models/v2_m5_guide_wrmsse/`, `reports/v2_m5_guide_wrmsse/`,
-      `reports/v2_m5_guide_wrmsse/figures/`), bảo toàn tuyệt đối biểu đồ v1.
-    - Khi truyền `paths` tường minh cùng `config`, áp dụng `_apply_config_paths`.
-    - Nếu thiếu tệp phụ không bắt buộc (`stage3_sanity_checks.json` hoặc `e09_optuna_study.json`),
-      bỏ qua minh bạch riêng biểu đồ tương ứng kèm cảnh báo thay vì dừng toàn bộ hay sao chép
-      dữ liệu v1 dưới nhãn v2.
+    - Khi `paths=None` (mặc định), tự động nạp cấu hình để dùng đúng kho artifact cấu hình
+      (`configs/stage4.yaml` / `configs/baseline.yaml` / `config` truyền vào).
+    - Khi truyền `paths` tường minh mà `config=None`, giữ nguyên `paths` (không ghi đè thư mục
+      đích) và chỉ đọc ngưỡng cấu hình để vẽ ranh giới ngân sách/chỉ số động.
+    - Xử lý minh bạch trường hợp thiếu artifact phụ hoặc thiếu một số thí nghiệm tùy chọn,
+      cảnh báo khi phát hiện trộn nhiều `metric_version` hoặc `cv_protocol_version`.
     """
     import matplotlib
 
@@ -11353,10 +15015,17 @@ def generate_stage3_4_figures(
         cfg = _resolve_stage3_config(config, base_paths)
         resolved_paths = _apply_config_paths(base_paths, cfg, explicit_override=config)
     elif config is not None:
-        cfg = _resolve_stage3_config(config, paths)
-        resolved_paths = _apply_config_paths(paths, cfg, explicit_override=config)
+        cfg_src = paths if (paths.configs_dir / "base.yaml").is_file() else M5Paths.from_root()
+        cfg = _resolve_stage3_config(config, cfg_src)
+        resolved_paths = (
+            _apply_config_paths(paths, cfg, explicit_override=config)
+            if bool(config.get("paths"))
+            else paths
+        )
     else:
         resolved_paths = paths
+        cfg_src = paths if (paths.configs_dir / "base.yaml").is_file() else M5Paths.from_root()
+        cfg = _resolve_stage3_config(None, cfg_src)
 
     out_dir = Path(output_dir) if output_dir is not None else resolved_paths.figures_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -11380,7 +15049,7 @@ def generate_stage3_4_figures(
     else:
         warnings.warn(
             f"Skipping stage3_sanity_checks.png: missing {sanity_path}. "
-            "Refusing to substitute historical v1 sanity check results under v2.",
+            "Refusing to substitute historical v1 sanity check results under active run.",
             UserWarning,
             stacklevel=2,
         )
@@ -11392,7 +15061,7 @@ def generate_stage3_4_figures(
     else:
         warnings.warn(
             f"Skipping stage4_optuna_tuning.png: missing {optuna_path}. "
-            "Refusing to substitute historical v1 Optuna search history under v2.",
+            "Refusing to substitute historical v1 Optuna search history under active run.",
             UserWarning,
             stacklevel=2,
         )
@@ -11401,8 +15070,40 @@ def generate_stage3_4_figures(
     for mp in sorted(resolved_paths.models_dir.glob("*_meta.json")):
         with mp.open("r", encoding="utf-8") as fh:
             payload = json.load(fh)
-        if "exp_id" in payload:
+        if isinstance(payload, dict) and "exp_id" in payload:
             meta_by_id[str(payload["exp_id"])] = payload
+
+    if not meta_by_id:
+        raise FileNotFoundError(
+            f"No model metadata JSON (*_meta.json) found in {resolved_paths.models_dir}"
+        )
+
+    # Kiểm tra nhất quán `metric_version` & `cv_protocol_version` giữa các thí nghiệm được vẽ.
+    metric_versions: set[str] = set()
+    cv_versions: set[str] = set()
+    for m in meta_by_id.values():
+        mv = m.get("metric_version")
+        if isinstance(mv, str) and mv.strip():
+            metric_versions.add(mv.strip())
+        cvv = m.get("cv_protocol_version")
+        if isinstance(cvv, str) and cvv.strip():
+            cv_versions.add(cvv.strip())
+    for col_name, target_set in (
+        ("metric_version", metric_versions),
+        ("cv_protocol_version", cv_versions),
+    ):
+        if col_name in exp_df.columns:
+            for val in exp_df[col_name].dropna().astype(str):
+                if val.strip():
+                    target_set.add(val.strip())
+    if len(metric_versions) > 1 or len(cv_versions) > 1:
+        warnings.warn(
+            "Mixed provenance versions detected across plotted experiments: "
+            f"metric_version={sorted(metric_versions)}, "
+            f"cv_protocol_version={sorted(cv_versions)}.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     core_ids = (
         "E00",
@@ -11422,16 +15123,22 @@ def generate_stage3_4_figures(
         "E12",
         "E13",
     )
-    missing_meta = [eid for eid in core_ids if eid not in meta_by_id]
-    if missing_meta:
-        raise FileNotFoundError(f"Missing model metadata JSON for: {missing_meta}")
+    missing_core = [eid for eid in core_ids if eid not in meta_by_id]
+    if missing_core:
+        warnings.warn(
+            f"Some Stage 3-4 metadata files are absent ({missing_core}); "
+            "plotting available experiments dynamically.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     outputs: dict[str, Path] = {}
     level_labels = [f"L{i}" for i in range(1, 13)]
-
-    # 1. Stage 3: 5-Fold Expanding Origin CV splits (`d_1..d_1913`, Test sealed `d_1914..d_1941`).
-    fig, ax = plt.subplots(figsize=(12, 4.8))
     fold_ids = sorted(int(f) for f in folds_df["fold"].unique())
+    n_folds_cv = len(fold_ids)
+
+    # 1. Stage 3: Expanding Origin CV splits.
+    fig, ax = plt.subplots(figsize=(12, 4.8))
     for pos, fid in enumerate(fold_ids):
         sub = folds_df[folds_df["fold"] == fid]
         tr = sub[sub["split"] == "train"]["d_num"]
@@ -11450,11 +15157,20 @@ def generate_stage3_4_figures(
             color="#DD8452",
             label="Val (28d)" if pos == 0 else None,
         )
-    ax.axvspan(1914, 1941, color="#C44E52", alpha=0.25, label="Sealed Test (d_1914..d_1941)")
+    max_d_num = int(folds_df["d_num"].max())
+    sealed_start = max_d_num + 1
+    sealed_end = sealed_start + M5_FORECAST_HORIZON - 1
+    ax.axvspan(
+        sealed_start,
+        sealed_end,
+        color="#C44E52",
+        alpha=0.25,
+        label=f"Sealed Test (d_{sealed_start}..d_{sealed_end})",
+    )
     ax.set_yticks(range(len(fold_ids)))
     ax.set_yticklabels([f"Fold {f}" for f in fold_ids])
     ax.set_xlabel("Day Index (d_num)")
-    ax.set_title("5-Fold Expanding Origin Temporal CV Splits (Stage 3 — L1.1 Sealed)")
+    ax.set_title(f"{n_folds_cv}-Fold Expanding Origin Temporal CV Splits (Stage 3 — L1.1 Sealed)")
     ax.legend(loc="lower left")
     ax.grid(axis="x", alpha=0.3)
     p1 = out_dir / "stage3_temporal_cv_splits.png"
@@ -11464,37 +15180,49 @@ def generate_stage3_4_figures(
     outputs["stage3_temporal_cv_splits"] = p1
 
     # 2. Stage 3: Baseline Tier-1 (E00) vs Tier-2 (E01) across folds and 12 hierarchy levels.
-    e00, e01 = meta_by_id["E00"], meta_by_id["E01"]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.2))
-    x = np.arange(len(e01["fold_wrmsse"]))
-    w = 0.27
-    ax1.bar(x - w, e00["fold_wrmsse"], w, label=f"E00 Naive(7) ({e00['val_wrmsse_mean']:.4f})")
-    if "fallback_fold_wrmsse" in e00:
-        ax1.bar(
-            x,
-            e00["fallback_fold_wrmsse"],
-            w,
-            label=f"E00 Ref(28) ({e00['fallback_val_wrmsse_mean']:.4f})",
+    if "E00" in meta_by_id and "E01" in meta_by_id:
+        e00, e01 = meta_by_id["E00"], meta_by_id["E01"]
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.2))
+        e01_folds = e01["fold_wrmsse"]
+        x = np.arange(len(e01_folds))
+        w = 0.27
+        ax1.bar(x - w, e00["fold_wrmsse"], w, label=f"E00 Naive(7) ({e00['val_wrmsse_mean']:.4f})")
+        if "fallback_fold_wrmsse" in e00:
+            ax1.bar(
+                x,
+                e00["fallback_fold_wrmsse"],
+                w,
+                label=f"E00 Ref(28) ({e00['fallback_val_wrmsse_mean']:.4f})",
+            )
+        ax1.bar(x + w, e01_folds, w, label=f"E01 LGBM ({e01['val_wrmsse_mean']:.4f})")
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(
+            [f"Fold {f}" for f in fold_ids]
+            if len(fold_ids) == len(x)
+            else [f"Fold {i}" for i in range(len(x))]
         )
-    ax1.bar(x + w, e01["fold_wrmsse"], w, label=f"E01 LGBM ({e01['val_wrmsse_mean']:.4f})")
-    ax1.set_xticks(x)
-    ax1.set_xticklabels([f"Fold {i}" for i in range(len(x))])
-    ax1.set_ylabel("Hierarchical WRMSSE (12 levels)")
-    ax1.set_title("Stage 3 Baselines per Fold (E00 vs E01)")
-    ax1.legend()
-    ax1.grid(axis="y", alpha=0.3)
+        ax1.set_ylabel("Hierarchical WRMSSE (12 levels)")
+        ax1.set_title("Stage 3 Baselines per Fold (E00 vs E01)")
+        ax1.legend()
+        ax1.grid(axis="y", alpha=0.3)
 
-    ax2.plot(level_labels, _mean_level_scores(e00), marker="s", label="E00 SeasonalNaive(7)")
-    ax2.plot(level_labels, _mean_level_scores(e01), marker="o", label="E01 LightGBM Tweedie")
-    ax2.set_ylabel("Mean WRMSSE across 5 folds")
-    ax2.set_title("WRMSSE by M5 Hierarchy Level (L1..L12)")
-    ax2.legend()
-    ax2.grid(alpha=0.3)
-    p2 = out_dir / "stage3_baseline_comparison.png"
-    fig.tight_layout()
-    fig.savefig(p2, dpi=dpi)
-    plt.close(fig)
-    outputs["stage3_baseline_comparison"] = p2
+        ax2.plot(level_labels, _mean_level_scores(e00), marker="s", label="E00 SeasonalNaive(7)")
+        ax2.plot(level_labels, _mean_level_scores(e01), marker="o", label="E01 LightGBM Tweedie")
+        ax2.set_ylabel(f"Mean WRMSSE across {len(e01_folds)} folds")
+        ax2.set_title("WRMSSE by M5 Hierarchy Level (L1..L12)")
+        ax2.legend()
+        ax2.grid(alpha=0.3)
+        p2 = out_dir / "stage3_baseline_comparison.png"
+        fig.tight_layout()
+        fig.savefig(p2, dpi=dpi)
+        plt.close(fig)
+        outputs["stage3_baseline_comparison"] = p2
+    else:
+        warnings.warn(
+            "Skipping stage3_baseline_comparison.png: missing E00 or E01 metadata.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # 3. Stage 3: 3 Sanity Checks (Gate 3) — chỉ vẽ khi có đúng artifact cùng phiên bản.
     if sanity is not None:
@@ -11502,13 +15230,16 @@ def generate_stage3_4_figures(
         c2 = sanity["checks"]["check_2_zero_input_baseline"]
         c3 = sanity["checks"]["check_3_single_subset_overfit"]
         fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15, 4.8))
+        train_mean_val = c1.get("train_mean_5fold")
+        if train_mean_val is None:
+            train_mean_val = c1.get("train_mean")
         ax1.bar(
             ["Train Mean", "Fold0 Init", "E01 OOF", "E00 OOF"],
             [
-                c1["train_mean_5fold"],
-                c1["fold0_init_pred_mean"],
-                c1["e01_oof_mean"],
-                c1["e00_oof_mean"],
+                float(train_mean_val or 0.0),
+                float(c1["fold0_init_pred_mean"]),
+                float(c1["e01_oof_mean"]),
+                float(c1["e00_oof_mean"]),
             ],
             color=["#7F7F7F", "#55A868", "#4C72B0", "#DD8452"],
         )
@@ -11544,8 +15275,13 @@ def generate_stage3_4_figures(
         plt.close(fig)
         outputs["stage3_sanity_checks"] = p3
 
-    # 4. Stage 4: E00..E13 Progression & Resource Trade-off.
-    core_rows = exp_df.set_index("exp_id").loc[list(core_ids)].reset_index()
+    # 4. Stage 4: Progression & Resource Trade-off.
+    exp_df_indexed = exp_df.drop_duplicates(subset=["exp_id"], keep="last").set_index("exp_id")
+    present_core_ids = [eid for eid in core_ids if eid in exp_df_indexed.index]
+    extra_csv_ids = [str(eid) for eid in exp_df_indexed.index if str(eid) not in core_ids]
+    plot_ids = present_core_ids + extra_csv_ids
+    core_rows = exp_df_indexed.loc[plot_ids].reset_index()
+
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5.5))
     colors = [
         "#8C8C8C"
@@ -11569,19 +15305,30 @@ def generate_stage3_4_figures(
         capsize=3,
     )
     ax1.set_ylabel("Hierarchical WRMSSE (mean +/- std)")
-    ax1.set_title("1-Variable Experiment Progression (E00..E13)")
+    prog_span = f"{plot_ids[0]}..{plot_ids[-1]}" if plot_ids else "Available"
+    ax1.set_title(f"1-Variable Experiment Progression ({prog_span})")
     ax1.tick_params(axis="x", rotation=40)
     ax1.grid(axis="y", alpha=0.3)
 
-    sizes = np.clip(core_rows["peak_ram_mb"].to_numpy(dtype=float) / 20.0, 40.0, 900.0)
-    ax2.scatter(
-        core_rows["train_time_sec"] / 60.0,
-        core_rows["val_wrmsse_mean"],
-        s=sizes,
-        c=colors,
-        alpha=0.8,
-        edgecolors="black",
+    raw_ram_vals = pd.to_numeric(core_rows["peak_ram_mb"], errors="coerce").to_numpy(dtype=float)
+    valid_ram = np.isfinite(raw_ram_vals) & (raw_ram_vals > 0.0)
+    sizes = np.where(valid_ram, np.clip(raw_ram_vals / 20.0, 40.0, 900.0), 80.0)
+    raw_time_mins = (
+        pd.to_numeric(core_rows["train_time_sec"], errors="coerce").to_numpy(dtype=float) / 60.0
     )
+    raw_wrmsse_vals = pd.to_numeric(core_rows["val_wrmsse_mean"], errors="coerce").to_numpy(
+        dtype=float
+    )
+    finite_scatter = np.isfinite(raw_time_mins) & np.isfinite(raw_wrmsse_vals)
+    if np.any(finite_scatter):
+        ax2.scatter(
+            raw_time_mins[finite_scatter],
+            raw_wrmsse_vals[finite_scatter],
+            s=sizes[finite_scatter],
+            c=[c for c, ok in zip(colors, finite_scatter) if ok],
+            alpha=0.8,
+            edgecolors="black",
+        )
     scatter_label_offsets: dict[str, tuple[float, float]] = {
         "E00": (10, -3),
         "E01": (-28, 14),
@@ -11600,8 +15347,14 @@ def generate_stage3_4_figures(
         "E12": (-30, 14),
         "E13": (12, -16),
     }
+    na_runtime_ids: list[str] = []
     for _, r in core_rows.iterrows():
         eid_str = str(r["exp_id"])
+        raw_t = pd.to_numeric(r["train_time_sec"], errors="coerce")
+        raw_w = pd.to_numeric(r["val_wrmsse_mean"], errors="coerce")
+        if not (np.isfinite(raw_t) and np.isfinite(raw_w)):
+            na_runtime_ids.append(eid_str)
+            continue
         dx, dy = scatter_label_offsets.get(eid_str, (6, 6))
         dist = float(np.hypot(dx, dy))
         arrow_kw = (
@@ -11611,17 +15364,38 @@ def generate_stage3_4_figures(
         )
         ax2.annotate(
             eid_str,
-            (float(r["train_time_sec"]) / 60.0, float(r["val_wrmsse_mean"])),
+            (float(raw_t) / 60.0, float(raw_w)),
             fontsize=8,
             xytext=(dx, dy),
             textcoords="offset points",
             arrowprops=arrow_kw,
         )
-    ax2.axvline(45.0, color="#C44E52", linestyle="--", label="CV Budget 45 min")
+    if na_runtime_ids:
+        ax2.text(
+            0.02,
+            0.98,
+            f"Runtime N/A: {', '.join(na_runtime_ids)}",
+            transform=ax2.transAxes,
+            va="top",
+            fontsize=8,
+            color="#666666",
+        )
+    max_train_sec = _parse_valid_pos_float(
+        (cfg.get("satisficing_thresholds") or {}).get("max_train_time_sec")
+    )
+    budget_min = (max_train_sec / 60.0) if max_train_sec is not None else 45.0
+    ax2.axvline(budget_min, color="#C44E52", linestyle="--", label=f"CV Budget {budget_min:g} min")
     ax2.margins(x=0.08, y=0.10)
-    ax2.set_xlabel("5-Fold CV Step Runtime (minutes; GPU: E07, E08, E11, E11-DIR, E13)")
+    gpu_exps = [
+        eid
+        for eid in plot_ids
+        if eid in meta_by_id and _infer_device_label(meta_by_id[eid]) == "GPU"
+    ]
+    hw_label = f"GPU: {', '.join(gpu_exps)}" if gpu_exps else "CPU-only"
+    e10_rt_tag = _format_e10_runtime_title_tag(meta_by_id)
+    ax2.set_xlabel(f"{n_folds_cv}-Fold CV Step Runtime (minutes; {hw_label})")
     ax2.set_ylabel("Mean Val WRMSSE")
-    ax2.set_title("WRMSSE vs Step Runtime & Peak RAM (bubble size; E10 E2E=49.4m)")
+    ax2.set_title(f"WRMSSE vs Step Runtime & Peak RAM (bubble size; {e10_rt_tag})")
     ax2.legend()
     ax2.grid(alpha=0.3)
     p4 = out_dir / "stage4_experiment_progression.png"
@@ -11630,142 +15404,281 @@ def generate_stage3_4_figures(
     plt.close(fig)
     outputs["stage4_experiment_progression"] = p4
 
-    # 5. Stage 4: Feature & Constraint Delta (E02..E05, E11/E11-DIR) & 12-Level Hierarchy Impact.
+    # 5. Stage 4: Feature & Constraint Delta & 12-Level Hierarchy Impact.
+    fe_pair_specs = (
+        ("E02 ZeroFilt", "E02", "E01"),
+        ("E03 CausalLags", "E03", "E02"),
+        ("E04 LOO TE", "E04", "E03"),
+        ("E05 Price+SNAP", "E05", "E03"),
+        ("E11 Trend/Stock", "E11", "E08"),
+        ("E11-DIR Mono", "E11-DIR", "E11"),
+    )
     fe_steps = [
-        ("E02 ZeroFilt", meta_by_id["E02"]["val_wrmsse_mean"] - e01["val_wrmsse_mean"]),
         (
-            "E03 CausalLags",
-            meta_by_id["E03"]["val_wrmsse_mean"] - meta_by_id["E02"]["val_wrmsse_mean"],
-        ),
-        (
-            "E04 LOO TE",
-            meta_by_id["E04"]["val_wrmsse_mean"] - meta_by_id["E03"]["val_wrmsse_mean"],
-        ),
-        (
-            "E05 Price+SNAP",
-            meta_by_id["E05"]["val_wrmsse_mean"] - meta_by_id["E03"]["val_wrmsse_mean"],
-        ),
-        (
-            "E11 Trend/Stock",
-            meta_by_id["E11"]["val_wrmsse_mean"] - meta_by_id["E08"]["val_wrmsse_mean"],
-        ),
-        (
-            "E11-DIR Mono",
-            meta_by_id["E11-DIR"]["val_wrmsse_mean"] - meta_by_id["E11"]["val_wrmsse_mean"],
-        ),
+            lbl,
+            float(meta_by_id[cur_id]["val_wrmsse_mean"])
+            - float(meta_by_id[ref_id]["val_wrmsse_mean"]),
+        )
+        for lbl, cur_id, ref_id in fe_pair_specs
+        if cur_id in meta_by_id and ref_id in meta_by_id
     ]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.2))
-    fe_labels = [s[0] for s in fe_steps]
-    fe_deltas = [float(s[1]) for s in fe_steps]
-    ax1.barh(
-        fe_labels,
-        fe_deltas,
-        color=["#55A868" if d < 0 else "#C44E52" for d in fe_deltas],
-    )
-    ax1.axvline(0.0, color="black", linewidth=0.8)
-    ax1.invert_yaxis()
-    ax1.set_xlabel("Delta Val WRMSSE vs Reference")
-    ax1.set_title("1-Variable Feature & Constraint Impact (E02..E05, E11/E11-DIR)")
-    ax1.grid(axis="x", alpha=0.3)
+    hier_candidates = [
+        (eid, lbl)
+        for eid, lbl in (
+            ("E01", "E01 Baseline"),
+            ("E03", "E03 + CausalLags"),
+            ("E08", "E08 XGBoost"),
+            ("E10", "E10 Ensemble"),
+            ("E12", "E12 + L9 LGBM Rec"),
+            ("E13", "E13 + L9 MLP Rec"),
+        )
+        if eid in meta_by_id and isinstance(meta_by_id[eid].get("fold_level_wrmsse"), Mapping)
+    ]
+    if fe_steps or hier_candidates:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.2))
+        if fe_steps:
+            fe_labels = [s[0] for s in fe_steps]
+            fe_deltas = [float(s[1]) for s in fe_steps]
+            ax1.barh(
+                fe_labels,
+                fe_deltas,
+                color=["#55A868" if d < 0 else "#C44E52" for d in fe_deltas],
+            )
+            ax1.axvline(0.0, color="black", linewidth=0.8)
+            ax1.invert_yaxis()
+        else:
+            ax1.text(0.5, 0.5, "No feature delta pairs available", ha="center", va="center")
+        ax1.set_xlabel("Delta Val WRMSSE vs Reference")
+        ax1.set_title("1-Variable Feature & Constraint Impact")
+        ax1.grid(axis="x", alpha=0.3)
 
-    for eid, lbl in (
-        ("E01", "E01 Baseline"),
-        ("E03", "E03 + CausalLags"),
-        ("E08", "E08 XGBoost"),
-        ("E10", "E10 Ensemble"),
-        ("E12", "E12 + L9 LGBM Rec"),
-        ("E13", "E13 + L9 MLP Rec"),
-    ):
-        ax2.plot(level_labels, _mean_level_scores(meta_by_id[eid]), marker="o", label=lbl)
-    ax2.set_ylabel("Mean WRMSSE (5 folds)")
-    ax2.set_title("Hierarchy Level WRMSSE Progression (L1..L12)")
-    ax2.legend()
-    ax2.grid(alpha=0.3)
-    p5 = out_dir / "stage4_fe_and_hierarchy_impact.png"
-    fig.tight_layout()
-    fig.savefig(p5, dpi=dpi)
-    plt.close(fig)
-    outputs["stage4_fe_and_hierarchy_impact"] = p5
+        if hier_candidates:
+            for eid, lbl in hier_candidates:
+                ax2.plot(level_labels, _mean_level_scores(meta_by_id[eid]), marker="o", label=lbl)
+            ax2.legend()
+        else:
+            ax2.text(0.5, 0.5, "No hierarchy level data available", ha="center", va="center")
+        ax2.set_ylabel(f"Mean WRMSSE ({n_folds_cv} folds)")
+        ax2.set_title("Hierarchy Level WRMSSE Progression (L1..L12)")
+        ax2.grid(alpha=0.3)
+        p5 = out_dir / "stage4_fe_and_hierarchy_impact.png"
+        fig.tight_layout()
+        fig.savefig(p5, dpi=dpi)
+        plt.close(fig)
+        outputs["stage4_fe_and_hierarchy_impact"] = p5
 
-    # 6. Stage 4: Loss Function Comparison (E05/E06a/E06b) & Model Diversity (E07..E13).
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.2))
-    loss_ids = ("E05", "E06a", "E06b")
-    ax1.bar(
-        ["E05 Tweedie 1.1", "E06a Tweedie 1.2", "E06b Poisson"],
-        [meta_by_id[eid]["val_wrmsse_mean"] for eid in loss_ids],
-        yerr=[meta_by_id[eid]["val_wrmsse_std"] for eid in loss_ids],
-        color=["#4C72B0", "#C44E52", "#C44E52"],
-        capsize=4,
-    )
-    ax1.set_ylabel("Val WRMSSE (mean +/- std)")
-    ax1.set_title("Loss Function Comparison on 37 Features")
-    ax1.grid(axis="y", alpha=0.3)
+    # 6. Stage 4: Loss Function Comparison & Model Diversity.
+    loss_candidates = [
+        (eid, lbl, col)
+        for eid, lbl, col in (
+            ("E05", "E05 Tweedie 1.1", "#4C72B0"),
+            ("E06a", "E06a Tweedie 1.2", "#C44E52"),
+            ("E06b", "E06b Poisson", "#C44E52"),
+        )
+        if eid in meta_by_id
+    ]
+    div_candidates = [
+        (eid, lbl)
+        for eid, lbl in (
+            ("E07", "E07 CatBoost"),
+            ("E09", "E09 LGBM Optuna"),
+            ("E08", "E08 XGBoost"),
+            ("E10", "E10 OOF Ensemble"),
+            ("E12", "E12 L9 LGBM Rec"),
+            ("E13", "E13 L9 MLP Rec"),
+        )
+        if eid in meta_by_id and isinstance(meta_by_id[eid].get("fold_wrmsse"), Sequence)
+    ]
+    if loss_candidates or div_candidates:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.2))
+        if loss_candidates:
+            ax1.bar(
+                [lbl for _, lbl, _ in loss_candidates],
+                [float(meta_by_id[eid]["val_wrmsse_mean"]) for eid, _, _ in loss_candidates],
+                yerr=[float(meta_by_id[eid]["val_wrmsse_std"]) for eid, _, _ in loss_candidates],
+                color=[col for _, _, col in loss_candidates],
+                capsize=4,
+            )
+        else:
+            ax1.text(0.5, 0.5, "No loss comparison models available", ha="center", va="center")
+        ax1.set_ylabel("Val WRMSSE (mean +/- std)")
+        ax1.set_title("Loss Function Comparison")
+        ax1.grid(axis="y", alpha=0.3)
 
-    for eid, lbl in (
-        ("E07", "E07 CatBoost"),
-        ("E09", "E09 LGBM Optuna"),
-        ("E08", "E08 XGBoost"),
-        ("E10", "E10 OOF Ensemble"),
-        ("E12", "E12 L9 LGBM Rec"),
-        ("E13", "E13 L9 MLP Rec"),
-    ):
-        f_vals = meta_by_id[eid]["fold_wrmsse"]
-        ax2.plot([f"F{i}" for i in range(len(f_vals))], f_vals, marker="o", label=lbl)
-    ax2.set_ylabel("Fold WRMSSE")
-    ax2.set_title("Model Family Diversity across 5 Folds")
-    ax2.legend()
-    ax2.grid(alpha=0.3)
-    p6 = out_dir / "stage4_loss_and_model_diversity.png"
-    fig.tight_layout()
-    fig.savefig(p6, dpi=dpi)
-    plt.close(fig)
-    outputs["stage4_loss_and_model_diversity"] = p6
+        if div_candidates:
+            for eid, lbl in div_candidates:
+                f_vals = meta_by_id[eid]["fold_wrmsse"]
+                f_lbls = (
+                    [f"F{f}" for f in fold_ids]
+                    if len(fold_ids) == len(f_vals)
+                    else [f"F{i}" for i in range(len(f_vals))]
+                )
+                ax2.plot(f_lbls, f_vals, marker="o", label=lbl)
+            ax2.legend()
+        else:
+            ax2.text(0.5, 0.5, "No model diversity families available", ha="center", va="center")
+        ax2.set_ylabel("Fold WRMSSE")
+        ax2.set_title(f"Model Family Diversity across {n_folds_cv} Folds")
+        ax2.grid(alpha=0.3)
+        p6 = out_dir / "stage4_loss_and_model_diversity.png"
+        fig.tight_layout()
+        fig.savefig(p6, dpi=dpi)
+        plt.close(fig)
+        outputs["stage4_loss_and_model_diversity"] = p6
 
-    # 7. Stage 4: Optuna TPE Search History & E05 vs E09 5-Fold Comparison (khi có study cùng bản).
+    # 7. Stage 4: Optuna TPE Search History & E05 vs E09 (v4 `fold_studies` + legacy `trials`).
     if optuna_study is not None:
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.0))
         comp_x, comp_y, prun_x, prun_y = [], [], [], []
         best_curve_x, best_curve_y = [], []
+        tick_positions: list[int] = []
+        tick_labels: list[str] = []
         best_so_far = float("inf")
-        for tr in optuna_study["trials"]:
-            t_num = int(tr["trial"])
-            if tr.get("status") == "complete" and tr.get("wrmsse") is not None:
-                val = float(tr["wrmsse"])
-                comp_x.append(t_num)
-                comp_y.append(val)
-                best_so_far = min(best_so_far, val)
-                best_curve_x.append(t_num)
-                best_curve_y.append(best_so_far)
+        best_label = "N/A"
+
+        raw_trials = optuna_study.get("trials")
+        raw_fold_studies = optuna_study.get("fold_studies")
+
+        if isinstance(raw_trials, list) and len(raw_trials) > 0:
+            for pos_t, tr in enumerate(raw_trials):
+                t_num = int(tr.get("trial", pos_t))
+                tick_positions.append(t_num)
+                tick_labels.append(f"T{t_num}")
+                if tr.get("status") == "complete" and tr.get("wrmsse") is not None:
+                    val = float(tr["wrmsse"])
+                    comp_x.append(t_num)
+                    comp_y.append(val)
+                    if val < best_so_far:
+                        best_so_far = val
+                        best_label = f"T{t_num}={val:.4f}"
+                    best_curve_x.append(t_num)
+                    best_curve_y.append(best_so_far)
+                else:
+                    p_val = tr.get("partial_wrmsse")
+                    if p_val is not None:
+                        prun_x.append(t_num)
+                        prun_y.append(float(p_val))
+            if "best_trial_number" in optuna_study and "best_search_wrmsse" in optuna_study:
+                best_label = (
+                    f"T{optuna_study['best_trial_number']}="
+                    f"{float(optuna_study['best_search_wrmsse']):.4f}"
+                )
+        elif raw_fold_studies is not None:
+            if isinstance(raw_fold_studies, Mapping):
+                study_items = [
+                    (int(k), v)
+                    for k, v in sorted(raw_fold_studies.items(), key=lambda kv: int(kv[0]))
+                    if isinstance(v, Mapping)
+                ]
+            elif isinstance(raw_fold_studies, Sequence):
+                study_items = [
+                    (int(fs.get("fold", idx)), fs)
+                    for idx, fs in enumerate(raw_fold_studies)
+                    if isinstance(fs, Mapping)
+                ]
+                study_items.sort(key=lambda item: item[0])
             else:
-                p_val = tr.get("partial_wrmsse")
-                if p_val is not None:
-                    prun_x.append(t_num)
-                    prun_y.append(float(p_val))
-        ax1.scatter(comp_x, comp_y, label="Complete", color="#4C72B0", s=60)
+                study_items = []
+
+            x_cursor = 0
+            for fs_pos, (fid, fs) in enumerate(study_items):
+                fs_trials = fs.get("trials")
+                if fs_pos > 0 and x_cursor > 0:
+                    ax1.axvline(x_cursor - 0.5, color="#CCCCCC", linestyle=":", linewidth=0.9)
+                if isinstance(fs_trials, Sequence) and len(fs_trials) > 0:
+                    fold_best = float("inf")
+                    fold_cx, fold_cy = [], []
+                    for pos_t, tr in enumerate(fs_trials):
+                        t_num = int(tr.get("trial", tr.get("number", pos_t)))
+                        tick_positions.append(x_cursor)
+                        tick_labels.append(f"F{fid}:T{t_num}")
+                        status = str(tr.get("status", tr.get("state", ""))).lower()
+                        val_raw = tr.get("wrmsse", tr.get("value"))
+                        if status == "complete" and val_raw is not None:
+                            val = float(val_raw)
+                            comp_x.append(x_cursor)
+                            comp_y.append(val)
+                            fold_best = min(fold_best, val)
+                            fold_cx.append(x_cursor)
+                            fold_cy.append(fold_best)
+                            if val < best_so_far:
+                                best_so_far = val
+                                best_label = f"F{fid}:T{t_num}={val:.4f}"
+                        else:
+                            p_val = tr.get("partial_wrmsse")
+                            if p_val is not None:
+                                prun_x.append(x_cursor)
+                                prun_y.append(float(p_val))
+                        x_cursor += 1
+                    if fold_cx:
+                        ax1.plot(
+                            fold_cx,
+                            fold_cy,
+                            linestyle="--",
+                            color="#55A868",
+                            label="Best-so-far" if fs_pos == 0 else None,
+                        )
+                else:
+                    val_raw = fs.get("best_inner_val_wrmsse")
+                    t_num = int(fs.get("best_trial_number", 0))
+                    tick_positions.append(x_cursor)
+                    tick_labels.append(f"F{fid}:T{t_num}")
+                    if val_raw is not None and math.isfinite(float(val_raw)):
+                        val = float(val_raw)
+                        comp_x.append(x_cursor)
+                        comp_y.append(val)
+                        best_curve_x.append(x_cursor)
+                        best_so_far = min(best_so_far, val)
+                        best_curve_y.append(best_so_far)
+                        if val <= best_so_far:
+                            best_label = f"F{fid}:T{t_num}={val:.4f}"
+                    x_cursor += 1
+
+        if comp_x:
+            ax1.scatter(comp_x, comp_y, label="Complete", color="#4C72B0", s=50)
         if prun_x:
-            ax1.scatter(prun_x, prun_y, marker="X", label="Pruned (partial)", color="#C44E52", s=60)
-        ax1.plot(best_curve_x, best_curve_y, linestyle="--", color="#55A868", label="Best-so-far")
-        ax1.set_xticks(range(int(optuna_study["n_trials"])))
-        ax1.set_xticklabels([f"T{i}" for i in range(int(optuna_study["n_trials"]))])
+            ax1.scatter(prun_x, prun_y, marker="X", label="Pruned (partial)", color="#C44E52", s=50)
+        if best_curve_x:
+            ax1.plot(
+                best_curve_x,
+                best_curve_y,
+                linestyle="--",
+                color="#55A868",
+                label="Best-so-far",
+            )
+        if tick_positions:
+            step_lbl = max(1, len(tick_positions) // 12)
+            ax1.set_xticks(tick_positions[::step_lbl])
+            ax1.set_xticklabels(tick_labels[::step_lbl], rotation=30, fontsize=8)
         ax1.set_ylabel("Search Objective WRMSSE")
-        ax1.set_title(
-            f"Optuna {optuna_study['sampler']} "
-            f"(Best T{optuna_study['best_trial_number']}={optuna_study['best_search_wrmsse']:.4f})"
-        )
-        ax1.legend()
+        sampler_str = str(optuna_study.get("sampler", "TPESampler"))
+        ax1.set_title(f"Optuna {sampler_str} (Best {best_label})")
+        if comp_x or prun_x or best_curve_x:
+            ax1.legend()
         ax1.grid(alpha=0.3)
 
-        e05_f = meta_by_id["E05"]["fold_wrmsse"]
-        e09_f = meta_by_id["E09"]["fold_wrmsse"]
-        fx = np.arange(len(e09_f))
-        ax2.bar(fx - 0.18, e05_f, 0.36, label="E05 Default", color="#DD8452")
-        ax2.bar(fx + 0.18, e09_f, 0.36, label="E09 Tuned", color="#4C72B0")
-        ax2.set_xticks(fx)
-        ax2.set_xticklabels([f"F{i}" for i in range(len(e09_f))])
-        ax2.set_ylabel("Fold WRMSSE")
-        ax2.set_title("5-Fold CV Refit: E05 Default vs E09 Optuna Tuned")
-        ax2.legend()
-        ax2.grid(axis="y", alpha=0.3)
+        if "E09" in meta_by_id:
+            e09_f = meta_by_id["E09"]["fold_wrmsse"]
+            fx = np.arange(len(e09_f))
+            if "E05" in meta_by_id and len(meta_by_id["E05"].get("fold_wrmsse", [])) == len(e09_f):
+                e05_f = meta_by_id["E05"]["fold_wrmsse"]
+                ax2.bar(fx - 0.18, e05_f, 0.36, label="E05 Default", color="#DD8452")
+                ax2.bar(fx + 0.18, e09_f, 0.36, label="E09 Tuned", color="#4C72B0")
+                ax2.set_title(f"{len(e09_f)}-Fold CV Refit: E05 Default vs E09 Optuna Tuned")
+            else:
+                ax2.bar(fx, e09_f, 0.5, label="E09 Tuned", color="#4C72B0")
+                ax2.set_title(f"{len(e09_f)}-Fold CV Refit: E09 Optuna Tuned")
+            ax2.set_xticks(fx)
+            ax2.set_xticklabels(
+                [f"F{f}" for f in fold_ids]
+                if len(fold_ids) == len(fx)
+                else [f"F{i}" for i in range(len(fx))]
+            )
+            ax2.set_ylabel("Fold WRMSSE")
+            ax2.legend()
+            ax2.grid(axis="y", alpha=0.3)
+        else:
+            ax2.text(0.5, 0.5, "E09 metadata unavailable", ha="center", va="center")
         p7 = out_dir / "stage4_optuna_tuning.png"
         fig.tight_layout()
         fig.savefig(p7, dpi=dpi)
@@ -11773,124 +15686,271 @@ def generate_stage3_4_figures(
         outputs["stage4_optuna_tuning"] = p7
 
     # 8. Stage 4: E10 Nested LOFO Weights, Cat-Scale Reconciliation & Cold-Start (Satisficing #3).
-    e10 = meta_by_id["E10"]
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16, 5.0))
-    cand_names = list(e10["candidate_names"])
-    idx_xgb = cand_names.index("E08_xgboost")
-    idx_lgb = cand_names.index("E09_lightgbm_tuned")
-    lofo_w = e10["lofo_weights_per_fold"]
-    w_xgb = [float(row[idx_xgb]) * 100.0 for row in lofo_w] + [
-        float(e10["consensus_weights"]["E08_xgboost"]) * 100.0
-    ]
-    w_lgb = [float(row[idx_lgb]) * 100.0 for row in lofo_w] + [
-        float(e10["consensus_weights"]["E09_lightgbm_tuned"]) * 100.0
-    ]
-    lbls = [f"F{i}" for i in range(len(lofo_w))] + ["Consensus"]
-    ax1.bar(lbls, w_xgb, label="E08 XGBoost", color="#4C72B0")
-    ax1.bar(lbls, w_lgb, bottom=w_xgb, label="E09 LGBM Optuna", color="#8172B3")
-    ax1.set_ylabel("Blend Weight (%)")
-    ax1.set_title("E10 Nested LOFO Blend Weights")
-    ax1.legend()
-    ax1.grid(axis="y", alpha=0.3)
+    if "E10" in meta_by_id:
+        e10 = meta_by_id["E10"]
+        fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16, 5.0))
+        cand_names = list(e10.get("candidate_names") or [])
+        lofo_w = e10.get("lofo_weights_per_fold") or []
+        raw_cons = e10.get("consensus_weights")
+        cons_map: dict[str, float] = {}
+        if isinstance(raw_cons, Mapping):
+            cons_map = {str(k): float(v) for k, v in raw_cons.items()}
+        elif isinstance(raw_cons, Sequence) and not isinstance(raw_cons, (str, bytes)):
+            cons_map = {
+                str(cname): float(raw_cons[idx])
+                for idx, cname in enumerate(cand_names)
+                if idx < len(raw_cons)
+            }
 
-    fl = [f"F{i}" for i in range(len(e10["fold_wrmsse"]))]
-    ax2.plot(fl, meta_by_id["E08"]["fold_wrmsse"], marker="o", linestyle="--", label="E08 Single")
-    ax2.plot(fl, e10["bottom_up_fold_wrmsse"], marker="s", linestyle=":", label="E10 Pure BU")
-    ax2.plot(fl, e10["fold_wrmsse"], marker="^", label="E10 + Cat-Scale Rec")
-    ax2.set_ylabel("Fold WRMSSE")
-    ax2.set_title("Bottom-Up vs Category-Scale Reconciliation")
-    ax2.legend()
-    ax2.grid(alpha=0.3)
+        active_cands: list[tuple[int, str]] = []
+        for idx_c, cname in enumerate(cand_names):
+            cons_nz = abs(cons_map.get(cname, 0.0)) > 1e-9
+            fold_nz = any(
+                idx_c < len(row) and abs(float(row[idx_c])) > 1e-9
+                for row in lofo_w
+            )
+            if cons_nz or fold_nz:
+                active_cands.append((idx_c, cname))
+        if not active_cands:
+            active_cands = [(idx_c, cname) for idx_c, cname in enumerate(cand_names)]
 
-    cs = e10.get("cold_start_diagnostics") or {}
-    recent_map = cs.get("cold_recent_ratio_per_fold") or {}
-    unseen_map = cs.get("unseen_in_train_ratio_per_fold") or {}
-    f_keys = sorted(recent_map.keys(), key=int)
-    fx = np.arange(len(f_keys))
-    ax3.bar(fx - 0.18, [float(recent_map[k]) for k in f_keys], 0.36, label="Recent <=8w")
-    ax3.bar(
-        fx + 0.18,
-        [float(unseen_map.get(k, 0.0)) for k in f_keys],
-        0.36,
-        label="Unseen in Train",
-    )
-    ax3.axhline(float(cs.get("max_allowed_ratio", 1.25)), color="#C44E52", linestyle="--")
-    ax3.set_xticks(fx)
-    ax3.set_xticklabels([f"F{k}" for k in f_keys])
-    ax3.set_ylabel("RMSE Ratio vs SeasonalNaive")
-    ax3.set_title("Satisficing #3: Cold-Start Bound (PASS <= 1.25x)")
-    ax3.legend()
-    ax3.grid(axis="y", alpha=0.3)
-    p8 = out_dir / "stage4_ensemble_and_reconciliation.png"
-    fig.tight_layout()
-    fig.savefig(p8, dpi=dpi)
-    plt.close(fig)
-    outputs["stage4_ensemble_and_reconciliation"] = p8
+        lbls = (
+            [f"F{f}" for f in fold_ids[: len(lofo_w)]]
+            if len(fold_ids) >= len(lofo_w)
+            else [f"F{i}" for i in range(len(lofo_w))]
+        ) + ["Consensus"]
+        palette = ["#4C72B0", "#8172B3", "#55A868", "#DD8452", "#C44E52", "#937860", "#DA8BC3"]
+        bottoms = np.zeros(len(lbls), dtype=float)
+        for p_idx, (idx_c, cname) in enumerate(active_cands):
+            vals = [
+                (float(row[idx_c]) * 100.0 if idx_c < len(row) else 0.0) for row in lofo_w
+            ] + [float(cons_map.get(cname, 0.0)) * 100.0]
+            ax1.bar(
+                lbls,
+                vals,
+                bottom=bottoms,
+                label=cname,
+                color=palette[p_idx % len(palette)],
+            )
+            bottoms = bottoms + np.asarray(vals, dtype=float)
+        ax1.set_ylabel("Blend Weight (%)")
+        ax1.set_title("E10 Nested LOFO Blend Weights")
+        if active_cands:
+            ax1.legend(fontsize=8)
+        ax1.grid(axis="y", alpha=0.3)
 
-    # 9. Stage 4: Direct L9 WRMSSE (E08-sum vs E12 vs E13) & 12-Level Summary (E08..E13).
-    e08_l9_vals = [float(meta_by_id["E08"]["fold_level_wrmsse"][str(f)]["9"]) for f in range(5)]
-    e12_l9_vals = [float(v) for v in meta_by_id["E12"]["l9_fold_wrmsse_e12_raw"]]
-    e13_l9_vals = [float(v) for v in meta_by_id["E13"]["l9_fold_wrmsse_e13_raw"]]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.2))
-    fx9 = np.arange(len(e08_l9_vals))
-    w9 = 0.25
-    ax1.bar(
-        fx9 - w9,
-        e08_l9_vals,
-        w9,
-        label=f"E08 sum L12->L9 ({np.mean(e08_l9_vals):.4f})",
-        color="#4C72B0",
-    )
-    ax1.bar(
-        fx9,
-        e12_l9_vals,
-        w9,
-        label=f"E12 L9 LGBM raw ({np.mean(e12_l9_vals):.4f})",
-        color="#DD8452",
-    )
-    ax1.bar(
-        fx9 + w9,
-        e13_l9_vals,
-        w9,
-        label=f"E13 L9 MLP raw ({np.mean(e13_l9_vals):.4f})",
-        color="#2CA02C",
-    )
-    ax1.set_xticks(fx9)
-    ax1.set_xticklabels([f"Fold {i}" for i in fx9])
-    ax1.set_ylim(0.0, max(max(e08_l9_vals), max(e12_l9_vals), max(e13_l9_vals)) * 1.22)
-    ax1.set_ylabel("Direct L9 WRMSSE (lower is better)")
-    ax1.set_title("Direct Level-9 WRMSSE by Fold (70 Store x Dept)")
-    ax1.legend(fontsize=8, loc="upper right")
-    ax1.grid(axis="y", alpha=0.3)
-
-    cmp_ids = ("E08", "E09", "E10", "E11", "E11-DIR", "E12", "E13")
-    cmp_means = [float(meta_by_id[eid]["val_wrmsse_mean"]) for eid in cmp_ids]
-    cmp_stds = [float(meta_by_id[eid]["val_wrmsse_std"]) for eid in cmp_ids]
-    cmp_colors = [
-        "#2CA02C"
-        if eid == "E13"
-        else (
-            "#55A868"
-            if eid == "E12"
-            else ("#4C72B0" if eid in ("E08", "E09", "E10") else "#C44E52")
+        e10_folds = e10.get("fold_wrmsse") or []
+        fl = (
+            [f"F{f}" for f in fold_ids[: len(e10_folds)]]
+            if len(fold_ids) >= len(e10_folds)
+            else [f"F{i}" for i in range(len(e10_folds))]
         )
-        for eid in cmp_ids
+        if "E08" in meta_by_id and len(meta_by_id["E08"].get("fold_wrmsse", [])) == len(fl):
+            ax2.plot(
+                fl,
+                meta_by_id["E08"]["fold_wrmsse"],
+                marker="o",
+                linestyle="--",
+                label="E08 Single",
+            )
+        if isinstance(e10.get("bottom_up_fold_wrmsse"), Sequence) and len(
+            e10["bottom_up_fold_wrmsse"]
+        ) == len(fl):
+            ax2.plot(
+                fl,
+                e10["bottom_up_fold_wrmsse"],
+                marker="s",
+                linestyle=":",
+                label="E10 Pure BU",
+            )
+        rec_applied = bool(e10.get("reconciliation_applied", False))
+        e10_rec_lbl = "E10 + Cat-Scale Rec" if rec_applied else "E10 (No Cat-Scale Rec)"
+        ax2.plot(fl, e10_folds, marker="^", label=e10_rec_lbl)
+        ax2.set_ylabel("Fold WRMSSE")
+        ax2.set_title("Bottom-Up vs Category-Scale Reconciliation")
+        ax2.legend()
+        ax2.grid(alpha=0.3)
+
+        cs = e10.get("cold_start_diagnostics") or {}
+        recent_map = cs.get("cold_recent_ratio_per_fold") or {}
+        unseen_map = cs.get("unseen_in_train_ratio_per_fold") or {}
+        f_keys = sorted(set(recent_map.keys()) | set(unseen_map.keys()), key=int)
+        if not f_keys:
+            f_keys = (
+                [str(f) for f in fold_ids]
+                if fold_ids
+                else [str(i) for i in range(len(e10_folds))]
+            )
+        fx = np.arange(len(f_keys))
+        rec_x, rec_y = [], []
+        uns_x, uns_y = [], []
+        na_notes: list[float] = []
+        for pos_i, fk in enumerate(f_keys):
+            rv = recent_map.get(fk)
+            uv = unseen_map.get(fk)
+            rv_f = (
+                float(rv)
+                if rv is not None and not isinstance(rv, bool) and math.isfinite(float(rv))
+                else None
+            )
+            uv_f = (
+                float(uv)
+                if uv is not None and not isinstance(uv, bool) and math.isfinite(float(uv))
+                else None
+            )
+            if rv_f is not None:
+                rec_x.append(float(pos_i) - 0.18)
+                rec_y.append(rv_f)
+            else:
+                na_notes.append(float(pos_i) - 0.18)
+            if uv_f is not None:
+                uns_x.append(float(pos_i) + 0.18)
+                uns_y.append(uv_f)
+            else:
+                na_notes.append(float(pos_i) + 0.18)
+        if rec_x:
+            ax3.bar(rec_x, rec_y, 0.36, label="Recent <=8w")
+        if uns_x:
+            ax3.bar(uns_x, uns_y, 0.36, label="Unseen in Train")
+        for x_na in na_notes:
+            ax3.text(
+                x_na,
+                0.02,
+                "N/A (0)",
+                ha="center",
+                va="bottom",
+                fontsize=7,
+                rotation=90,
+                color="#666666",
+            )
+        max_allowed = float(cs.get("max_allowed_ratio", 1.25))
+        ax3.axhline(max_allowed, color="#C44E52", linestyle="--")
+        ax3.set_xticks(fx)
+        ax3.set_xticklabels([f"F{k}" for k in f_keys])
+        ax3.set_ylabel("RMSE Ratio vs SeasonalNaive")
+        cs_status = cs.get("cold_start_status")
+        if cs_status is None:
+            if not cs:
+                cs_status = CheckStatus.NOT_MEASURED.value
+            elif cs.get("cold_start_ok") is True:
+                cs_status = CheckStatus.PASS.value
+            else:
+                cs_status = CheckStatus.FAIL.value
+        if cs_status == CheckStatus.PASS.value:
+            cs_title = f"Satisficing #3: Cold-Start Bound (PASS <= {max_allowed:.2f}x)"
+        elif cs_status == CheckStatus.FAIL.value:
+            cs_title = f"Satisficing #3: Cold-Start Bound (FAIL > {max_allowed:.2f}x)"
+        else:
+            cs_title = (
+                f"Satisficing #3: Cold-Start Bound ({cs_status}; limit <= {max_allowed:.2f}x)"
+            )
+        ax3.set_title(cs_title)
+        if rec_x or uns_x:
+            ax3.legend()
+        ax3.grid(axis="y", alpha=0.3)
+        p8 = out_dir / "stage4_ensemble_and_reconciliation.png"
+        fig.tight_layout()
+        fig.savefig(p8, dpi=dpi)
+        plt.close(fig)
+        outputs["stage4_ensemble_and_reconciliation"] = p8
+    else:
+        warnings.warn(
+            "Skipping stage4_ensemble_and_reconciliation.png: missing E10 metadata.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    # 9. Stage 4: Direct L9 WRMSSE & 12-Level Summary.
+    e08_meta = meta_by_id.get("E08")
+    e12_meta = meta_by_id.get("E12")
+    e13_meta = meta_by_id.get("E13")
+    cmp_ids = [
+        eid
+        for eid in ("E08", "E09", "E10", "E11", "E11-DIR", "E12", "E13")
+        if eid in meta_by_id
     ]
-    y_pos = np.arange(len(cmp_ids))
-    ax2.barh(y_pos, cmp_means[::-1], xerr=cmp_stds[::-1], color=cmp_colors[::-1], capsize=3)
-    ax2.set_yticks(y_pos)
-    ax2.set_yticklabels(list(cmp_ids)[::-1])
-    for idx_b, (m_val, s_val) in enumerate(zip(cmp_means[::-1], cmp_stds[::-1])):
-        ax2.text(m_val + s_val + 0.003, idx_b, f"{m_val:.4f}", va="center", fontsize=8)
-    ax2.set_xlim(min(cmp_means) - 0.09, max(m + s for m, s in zip(cmp_means, cmp_stds)) + 0.06)
-    ax2.set_xlabel("12-Level Hierarchical WRMSSE (mean +/- std)")
-    ax2.set_title("5-Fold CV Comparison: E08..E13 (12 Levels)")
-    ax2.grid(axis="x", alpha=0.3)
-    p9 = out_dir / "stage4_l9_reconciliation_and_dl.png"
-    fig.tight_layout()
-    fig.savefig(p9, dpi=dpi)
-    plt.close(fig)
-    outputs["stage4_l9_reconciliation_and_dl"] = p9
+    if (e08_meta or e12_meta or e13_meta) and cmp_ids:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5.2))
+        l9_series: list[tuple[str, list[float], str]] = []
+        l9_fold_ids: list[int] = list(fold_ids)
+        if e08_meta and isinstance(e08_meta.get("fold_level_wrmsse"), Mapping):
+            e08_fkeys = sorted(e08_meta["fold_level_wrmsse"].keys(), key=int)
+            if e08_fkeys:
+                l9_fold_ids = [int(fk) for fk in e08_fkeys]
+            e08_l9_vals = [float(e08_meta["fold_level_wrmsse"][fk]["9"]) for fk in e08_fkeys]
+            if e08_l9_vals:
+                l9_series.append(
+                    (f"E08 sum L12->L9 ({np.mean(e08_l9_vals):.4f})", e08_l9_vals, "#4C72B0")
+                )
+        if e12_meta and isinstance(e12_meta.get("l9_fold_wrmsse_e12_raw"), Sequence):
+            e12_l9_vals = [float(v) for v in e12_meta["l9_fold_wrmsse_e12_raw"]]
+            if e12_l9_vals:
+                l9_series.append(
+                    (f"E12 L9 LGBM raw ({np.mean(e12_l9_vals):.4f})", e12_l9_vals, "#DD8452")
+                )
+        if e13_meta and isinstance(e13_meta.get("l9_fold_wrmsse_e13_raw"), Sequence):
+            e13_l9_vals = [float(v) for v in e13_meta["l9_fold_wrmsse_e13_raw"]]
+            if e13_l9_vals:
+                l9_series.append(
+                    (f"E13 L9 MLP raw ({np.mean(e13_l9_vals):.4f})", e13_l9_vals, "#2CA02C")
+                )
+
+        if l9_series:
+            n_l9_folds = min(len(vals) for _, vals, _ in l9_series)
+            fx9 = np.arange(n_l9_folds)
+            n_bars = len(l9_series)
+            w9 = 0.75 / max(1, n_bars)
+            offsets = (np.arange(n_bars) - (n_bars - 1) / 2.0) * w9
+            max_l9 = 0.0
+            for (lbl, vals, col), off in zip(l9_series, offsets):
+                sliced = vals[:n_l9_folds]
+                ax1.bar(fx9 + off, sliced, w9, label=lbl, color=col)
+                max_l9 = max(max_l9, max(sliced))
+            ax1.set_xticks(fx9)
+            ax1.set_xticklabels(
+                [f"Fold {fid}" for fid in l9_fold_ids[:n_l9_folds]]
+                if len(l9_fold_ids) >= n_l9_folds
+                else [f"Fold {i}" for i in fx9]
+            )
+            ax1.set_ylim(0.0, max(1e-6, max_l9 * 1.22))
+            ax1.legend(fontsize=8, loc="upper right")
+        else:
+            ax1.text(0.5, 0.5, "No L9 WRMSSE data available", ha="center", va="center")
+        ax1.set_ylabel("Direct L9 WRMSSE (lower is better)")
+        ax1.set_title("Direct Level-9 WRMSSE by Fold (Store x Dept)")
+        ax1.grid(axis="y", alpha=0.3)
+
+        cmp_means = [float(meta_by_id[eid]["val_wrmsse_mean"]) for eid in cmp_ids]
+        cmp_stds = [float(meta_by_id[eid]["val_wrmsse_std"]) for eid in cmp_ids]
+        cmp_colors = [
+            "#2CA02C"
+            if eid == "E13"
+            else (
+                "#55A868"
+                if eid == "E12"
+                else ("#4C72B0" if eid in ("E08", "E09", "E10") else "#C44E52")
+            )
+            for eid in cmp_ids
+        ]
+        y_pos = np.arange(len(cmp_ids))
+        ax2.barh(y_pos, cmp_means[::-1], xerr=cmp_stds[::-1], color=cmp_colors[::-1], capsize=3)
+        ax2.set_yticks(y_pos)
+        ax2.set_yticklabels(list(cmp_ids)[::-1])
+        for idx_b, (m_val, s_val) in enumerate(zip(cmp_means[::-1], cmp_stds[::-1])):
+            ax2.text(m_val + s_val + 0.003, idx_b, f"{m_val:.4f}", va="center", fontsize=8)
+        ax2.set_xlim(
+            min(cmp_means) - 0.09,
+            max(m + s for m, s in zip(cmp_means, cmp_stds)) + 0.06,
+        )
+        ax2.set_xlabel("12-Level Hierarchical WRMSSE (mean +/- std)")
+        cmp_span = f"{cmp_ids[0]}..{cmp_ids[-1]}"
+        ax2.set_title(f"{n_folds_cv}-Fold CV Comparison: {cmp_span} (12 Levels)")
+        ax2.grid(axis="x", alpha=0.3)
+        p9 = out_dir / "stage4_l9_reconciliation_and_dl.png"
+        fig.tight_layout()
+        fig.savefig(p9, dpi=dpi)
+        plt.close(fig)
+        outputs["stage4_l9_reconciliation_and_dl"] = p9
 
     return outputs
 
@@ -11957,7 +16017,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "figures":
         fig_cfg = _resolve_stage3_config(override_cfg, paths)
         fig_paths = _apply_config_paths(paths, fig_cfg, explicit_override=override_cfg)
-        generated = generate_stage3_4_figures(paths=fig_paths)
+        generated = generate_stage3_4_figures(paths=fig_paths, config=override_cfg)
         print(
             f"Generated {len(generated)} Stage 3-4 figures in {fig_paths.figures_dir}",
             flush=True,
@@ -11981,10 +16041,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print("\n=== Stage 4 Summary ===", flush=True)
     for eid, res in summary["experiments"].items():
+        rt_val = res.get("train_time_sec")
+        rm_val = res.get("peak_ram_mb")
+        rt_str = (
+            f"{float(rt_val):.1f}s"
+            if is_valid_finite_nonneg_number(rt_val)
+            else f"N/A ({res.get('runtime_status', 'unavailable')})"
+        )
+        rm_str = (
+            f"{float(rm_val):.1f}MB"
+            if is_valid_finite_nonneg_number(rm_val) and float(rm_val) > 0.0
+            else f"N/A ({res.get('ram_status', 'unavailable')})"
+        )
         print(
             f"  {eid:5s} | {res['model_name']:22s} | WRMSSE={res['val_wrmsse_mean']:.4f} "
-            f"+/- {res['val_wrmsse_std']:.4f} | time={res['train_time_sec']:.1f}s | "
-            f"RAM={res['peak_ram_mb']:.1f}MB | {res['decision']}",
+            f"+/- {res['val_wrmsse_std']:.4f} | time={rt_str} | "
+            f"RAM={rm_str} | {res['decision']}",
             flush=True,
         )
     return 0

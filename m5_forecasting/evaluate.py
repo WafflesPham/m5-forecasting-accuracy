@@ -8,8 +8,10 @@ không đụng tới tập kiểm thử niêm phong `d_1914..d_1941` (`L1.1`).
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from enum import Enum
 from typing import Any, Literal
 
 import numpy as np
@@ -795,39 +797,339 @@ def paired_wilcoxon_or_ttest(
     return float(res.statistic), float(res.pvalue)
 
 
+class CheckStatus(str, Enum):
+    """Trạng thái chuẩn hóa cho các tiêu chí kiểm tra thỏa mãn và hợp lệ mô hình."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    NOT_MEASURED = "NOT_MEASURED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    NO_SAMPLES = "NO_SAMPLES"
+    INVALID = "INVALID"
+
+
+def _parse_finite_float(value: Any) -> tuple[bool, float | None]:
+    """Phân tích giá trị số thực hữu hạn nghiêm ngặt (từ chối None, bool, NaN, ±Inf)."""
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return False, None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return False, None
+    if not math.isfinite(fval):
+        return False, None
+    return True, fval
+
+
 def check_satisficing_metrics(
-    metrics: dict[str, float],
-    thresholds: dict[str, float],
-) -> dict[str, bool]:
+    metrics: Mapping[str, Any],
+    thresholds: Mapping[str, Any],
+) -> dict[str, Any]:
     """Đánh giá các chỉ số thỏa mãn (Satisficing Metrics) theo ngưỡng trên/dưới.
 
     Theo khung Andrew Ng: ngoài chỉ số tối ưu `WRMSSE`, mô hình phải vượt qua 3 ràng buộc
-    cốt lõi về thời gian huấn luyện, bộ nhớ RAM đỉnh và tính không âm của dự báo (hỗ trợ
-    thêm khóa độ trễ tùy chọn nếu được truyền vào).
+    cốt lõi về thời gian huấn luyện (`train_time_sec <= max_train_time_sec`), bộ nhớ RAM
+    đỉnh (`0 < peak_ram_mb <= max_ram_mb`) và tính không âm/hợp lệ của dự báo
+    (`min_pred >= thresholds["min_pred"]`, kèm `all_preds_finite` nếu được cung cấp).
+    Hỗ trợ thêm khóa độ trễ tùy chọn (`p95_latency_ms <= max_latency_ms`) khi được khai báo.
 
     Tham số:
         metrics: Từ điển các giá trị đo được từ lần chạy.
         thresholds: Từ điển ngưỡng cho phép tương ứng.
 
     Trả về:
-        Từ điển kết quả boolean cho từng ràng buộc và khóa tổng hợp `all_passed`.
+        Từ điển gồm các khóa boolean tương thích ngược (`train_time_ok`, `ram_ok`,
+        `non_negative_ok`, `all_passed`, và `latency_ok` nếu áp dụng), cùng `statuses`,
+        `overall_status` và `status_details` dùng chuẩn `CheckStatus`.
     """
-    results: dict[str, bool] = {}
-    if "train_time_sec" in metrics and "max_train_time_sec" in thresholds:
-        results["train_time_ok"] = (
-            float(metrics["train_time_sec"]) <= float(thresholds["max_train_time_sec"])
-        )
-    if "peak_ram_mb" in metrics and "max_ram_mb" in thresholds:
-        results["ram_ok"] = float(metrics["peak_ram_mb"]) <= float(thresholds["max_ram_mb"])
-    if "p95_latency_ms" in metrics and "max_latency_ms" in thresholds:
-        results["latency_ok"] = (
-            float(metrics["p95_latency_ms"]) <= float(thresholds["max_latency_ms"])
-        )
-    if "min_pred" in metrics:
-        min_allowed = float(thresholds.get("min_pred", 0.0))
-        results["non_negative_ok"] = float(metrics["min_pred"]) >= min_allowed
+    m: Mapping[str, Any] = metrics if isinstance(metrics, Mapping) else {}
+    t: Mapping[str, Any] = thresholds if isinstance(thresholds, Mapping) else {}
 
-    results["all_passed"] = bool(results) and all(results.values())
+    _unmeasured_hints = {"unavailable", "partial_resumed", "not_measured"}
+
+    # 1. Runtime: train_time_sec (finite >= 0) <= max_train_time_sec (finite >= 0)
+    runtime_hint = (
+        str(m.get("runtime_status", "")).strip().lower()
+        if m.get("runtime_status") is not None
+        else ""
+    )
+    runtime_unmeasured_hint = (
+        "train_time_sec" in m
+        and m["train_time_sec"] is None
+        and runtime_hint in _unmeasured_hints
+    )
+    runtime_val: float | None = None
+    max_time_val: float | None = None
+    runtime_invalid_reason = ""
+    if "train_time_sec" in m and not runtime_unmeasured_hint:
+        ok_rt, parsed_rt = _parse_finite_float(m["train_time_sec"])
+        if not ok_rt or parsed_rt is None or parsed_rt < 0.0:
+            runtime_invalid_reason = f"invalid train_time_sec: {m['train_time_sec']!r}"
+        else:
+            runtime_val = parsed_rt
+    if "max_train_time_sec" in t and not runtime_invalid_reason:
+        ok_mt, parsed_mt = _parse_finite_float(t["max_train_time_sec"])
+        if not ok_mt or parsed_mt is None or parsed_mt < 0.0:
+            runtime_invalid_reason = f"invalid max_train_time_sec: {t['max_train_time_sec']!r}"
+        else:
+            max_time_val = parsed_mt
+
+    if runtime_invalid_reason:
+        runtime_status = CheckStatus.INVALID.value
+        train_time_ok = False
+        runtime_reason = runtime_invalid_reason
+    elif (
+        "train_time_sec" not in m
+        or "max_train_time_sec" not in t
+        or runtime_unmeasured_hint
+        or runtime_val is None
+        or max_time_val is None
+    ):
+        runtime_status = CheckStatus.NOT_MEASURED.value
+        train_time_ok = False
+        runtime_reason = "missing train_time_sec or max_train_time_sec"
+    elif runtime_val <= max_time_val:
+        runtime_status = CheckStatus.PASS.value
+        train_time_ok = True
+        runtime_reason = "ok"
+    else:
+        runtime_status = CheckStatus.FAIL.value
+        train_time_ok = False
+        runtime_reason = f"train_time_sec {runtime_val} > max_train_time_sec {max_time_val}"
+
+    # 2. RAM: peak_ram_mb (finite > 0) <= max_ram_mb (finite > 0)
+    ram_hint = (
+        str(m.get("ram_status", "")).strip().lower()
+        if m.get("ram_status") is not None
+        else ""
+    )
+    ram_unmeasured_hint = (
+        "peak_ram_mb" in m
+        and m["peak_ram_mb"] is None
+        and ram_hint in _unmeasured_hints
+    )
+    ram_val: float | None = None
+    max_ram_val: float | None = None
+    ram_invalid_reason = ""
+    if "peak_ram_mb" in m and not ram_unmeasured_hint:
+        ok_rm, parsed_rm = _parse_finite_float(m["peak_ram_mb"])
+        if not ok_rm or parsed_rm is None or parsed_rm <= 0.0:
+            ram_invalid_reason = f"invalid peak_ram_mb: {m['peak_ram_mb']!r}"
+        else:
+            ram_val = parsed_rm
+    if "max_ram_mb" in t and not ram_invalid_reason:
+        ok_mr, parsed_mr = _parse_finite_float(t["max_ram_mb"])
+        if not ok_mr or parsed_mr is None or parsed_mr <= 0.0:
+            ram_invalid_reason = f"invalid max_ram_mb: {t['max_ram_mb']!r}"
+        else:
+            max_ram_val = parsed_mr
+
+    if ram_invalid_reason:
+        ram_status = CheckStatus.INVALID.value
+        ram_ok = False
+        ram_reason = ram_invalid_reason
+    elif (
+        "peak_ram_mb" not in m
+        or "max_ram_mb" not in t
+        or ram_unmeasured_hint
+        or ram_val is None
+        or max_ram_val is None
+    ):
+        ram_status = CheckStatus.NOT_MEASURED.value
+        ram_ok = False
+        ram_reason = "missing peak_ram_mb or max_ram_mb"
+    elif ram_val <= max_ram_val:
+        ram_status = CheckStatus.PASS.value
+        ram_ok = True
+        ram_reason = "ok"
+    else:
+        ram_status = CheckStatus.FAIL.value
+        ram_ok = False
+        ram_reason = f"peak_ram_mb {ram_val} > max_ram_mb {max_ram_val}"
+
+    # 3. Non-negative & prediction validity: min_pred >= thresholds["min_pred"] + all_preds_finite
+    has_apf = "all_preds_finite" in m
+    apf_invalid_reason = ""
+    if has_apf:
+        apf_raw = m["all_preds_finite"]
+        if not isinstance(apf_raw, (bool, np.bool_)):
+            apf_invalid_reason = f"invalid all_preds_finite type: {apf_raw!r}"
+        elif not bool(apf_raw):
+            apf_invalid_reason = "all_preds_finite is False"
+
+    min_pred_val: float | None = None
+    min_allowed_val: float | None = None
+    pred_invalid_reason = ""
+    if "min_pred" in m:
+        ok_mp, parsed_mp = _parse_finite_float(m["min_pred"])
+        if not ok_mp or parsed_mp is None:
+            pred_invalid_reason = f"invalid min_pred: {m['min_pred']!r}"
+        else:
+            min_pred_val = parsed_mp
+    if "min_pred" in t and not pred_invalid_reason:
+        ok_ma, parsed_ma = _parse_finite_float(t["min_pred"])
+        if not ok_ma or parsed_ma is None:
+            pred_invalid_reason = f"invalid threshold min_pred: {t['min_pred']!r}"
+        else:
+            min_allowed_val = parsed_ma
+
+    if apf_invalid_reason or pred_invalid_reason:
+        non_neg_status = CheckStatus.INVALID.value
+        pred_validity_status = CheckStatus.INVALID.value
+        non_negative_ok = False
+        combined_reason = apf_invalid_reason or pred_invalid_reason
+        non_neg_reason = combined_reason
+        pred_validity_reason = combined_reason
+    elif (
+        "min_pred" not in m
+        or "min_pred" not in t
+        or min_pred_val is None
+        or min_allowed_val is None
+    ):
+        non_neg_status = CheckStatus.NOT_MEASURED.value
+        pred_validity_status = CheckStatus.NOT_MEASURED.value
+        non_negative_ok = False
+        non_neg_reason = "missing min_pred in metrics or thresholds"
+        pred_validity_reason = "missing min_pred or all_preds_finite"
+    elif min_pred_val >= min_allowed_val:
+        non_neg_status = CheckStatus.PASS.value
+        non_negative_ok = True
+        non_neg_reason = "ok"
+        if has_apf:
+            pred_validity_status = CheckStatus.PASS.value
+            pred_validity_reason = "ok"
+        else:
+            pred_validity_status = CheckStatus.NOT_MEASURED.value
+            pred_validity_reason = "all_preds_finite omitted"
+    else:
+        non_neg_status = CheckStatus.FAIL.value
+        pred_validity_status = CheckStatus.FAIL.value
+        non_negative_ok = False
+        fail_msg = f"min_pred {min_pred_val} < threshold {min_allowed_val}"
+        non_neg_reason = fail_msg
+        pred_validity_reason = fail_msg
+
+    # 4. Optional latency: p95_latency_ms (finite >= 0) <= max_latency_ms (finite > 0)
+    latency_applicable = ("max_latency_ms" in t) or ("p95_latency_ms" in m)
+    latency_ok_val: bool | None = None
+    if not latency_applicable:
+        latency_status = CheckStatus.NOT_APPLICABLE.value
+        latency_reason = "latency threshold not configured"
+    else:
+        latency_hint = (
+            str(m.get("latency_status", "")).strip().lower()
+            if m.get("latency_status") is not None
+            else ""
+        )
+        latency_unmeasured_hint = (
+            "p95_latency_ms" in m
+            and m["p95_latency_ms"] is None
+            and latency_hint in _unmeasured_hints
+        )
+        lat_val: float | None = None
+        max_lat_val: float | None = None
+        lat_invalid_reason = ""
+        if "p95_latency_ms" in m and not latency_unmeasured_hint:
+            ok_lat, parsed_lat = _parse_finite_float(m["p95_latency_ms"])
+            if not ok_lat or parsed_lat is None or parsed_lat < 0.0:
+                lat_invalid_reason = f"invalid p95_latency_ms: {m['p95_latency_ms']!r}"
+            else:
+                lat_val = parsed_lat
+        if "max_latency_ms" in t and not lat_invalid_reason:
+            ok_ml, parsed_ml = _parse_finite_float(t["max_latency_ms"])
+            if not ok_ml or parsed_ml is None or parsed_ml <= 0.0:
+                lat_invalid_reason = f"invalid max_latency_ms: {t['max_latency_ms']!r}"
+            else:
+                max_lat_val = parsed_ml
+
+        if lat_invalid_reason:
+            latency_status = CheckStatus.INVALID.value
+            latency_ok_val = False
+            latency_reason = lat_invalid_reason
+        elif (
+            "p95_latency_ms" not in m
+            or "max_latency_ms" not in t
+            or latency_unmeasured_hint
+            or lat_val is None
+            or max_lat_val is None
+        ):
+            latency_status = CheckStatus.NOT_MEASURED.value
+            latency_ok_val = False
+            latency_reason = "missing p95_latency_ms or max_latency_ms"
+        elif lat_val <= max_lat_val:
+            latency_status = CheckStatus.PASS.value
+            latency_ok_val = True
+            latency_reason = "ok"
+        else:
+            latency_status = CheckStatus.FAIL.value
+            latency_ok_val = False
+            latency_reason = f"p95_latency_ms {lat_val} > max_latency_ms {max_lat_val}"
+
+    active_statuses = [runtime_status, ram_status, non_neg_status]
+    if latency_applicable:
+        active_statuses.append(latency_status)
+
+    if CheckStatus.INVALID.value in active_statuses:
+        overall_status = CheckStatus.INVALID.value
+    elif CheckStatus.FAIL.value in active_statuses:
+        overall_status = CheckStatus.FAIL.value
+    elif CheckStatus.NOT_MEASURED.value in active_statuses:
+        overall_status = CheckStatus.NOT_MEASURED.value
+    elif CheckStatus.NO_SAMPLES.value in active_statuses:
+        overall_status = CheckStatus.NO_SAMPLES.value
+    else:
+        overall_status = CheckStatus.PASS.value
+
+    statuses = {
+        "runtime": runtime_status,
+        "ram": ram_status,
+        "non_negative": non_neg_status,
+        "pred_validity": pred_validity_status,
+        "latency": latency_status,
+    }
+    status_details = {
+        "runtime": {"status": runtime_status, "ok": train_time_ok, "reason": runtime_reason},
+        "ram": {"status": ram_status, "ok": ram_ok, "reason": ram_reason},
+        "non_negative": {
+            "status": non_neg_status,
+            "ok": non_negative_ok,
+            "reason": non_neg_reason,
+        },
+        "pred_validity": {
+            "status": pred_validity_status,
+            "ok": pred_validity_status == CheckStatus.PASS.value,
+            "reason": pred_validity_reason,
+        },
+        "latency": {
+            "status": latency_status,
+            "ok": latency_ok_val,
+            "reason": latency_reason,
+        },
+    }
+
+    results: dict[str, Any] = {
+        "train_time_ok": train_time_ok,
+        "ram_ok": ram_ok,
+        "non_negative_ok": non_negative_ok,
+    }
+    if latency_applicable and latency_ok_val is not None:
+        results["latency_ok"] = latency_ok_val
+
+    results["all_passed"] = (
+        train_time_ok is True
+        and ram_ok is True
+        and non_negative_ok is True
+        and runtime_status == CheckStatus.PASS.value
+        and ram_status == CheckStatus.PASS.value
+        and non_neg_status == CheckStatus.PASS.value
+        and (
+            not latency_applicable
+            or (latency_ok_val is True and latency_status == CheckStatus.PASS.value)
+        )
+    )
+    results["overall_status"] = overall_status
+    results["statuses"] = statuses
+    results["status_details"] = status_details
     return results
 
 

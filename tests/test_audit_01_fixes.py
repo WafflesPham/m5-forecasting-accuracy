@@ -738,6 +738,7 @@ def test_phuctra_metric_version_cache_checkpoint_and_e01_sync(tmp_path: Path) ->
         _save_experiment_artifacts,
         _save_fold_checkpoint,
         _try_load_cached_meta,
+        compute_file_sha256,
     )
 
     paths = M5Paths.from_root(tmp_path)
@@ -824,6 +825,7 @@ def test_phuctra_metric_version_cache_checkpoint_and_e01_sync(tmp_path: Path) ->
                 "structural_zero_version": STRUCTURAL_ZERO_RULE_VERSION,
                 "feature_spec": {"filter_structural_zeros": True},
                 "oof_path": str(oof_clean_p),
+                "oof_sha256": compute_file_sha256(oof_clean_p),
             }
         ),
         encoding="utf-8",

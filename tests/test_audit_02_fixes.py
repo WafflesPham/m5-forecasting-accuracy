@@ -119,6 +119,14 @@ def _write_fake_e01(
         oof = np.full((n_folds, n_series, horizon), 2.0, dtype=np.float32)
     oof_p = paths.models_dir / "oof_e01_lightgbm_tweedie.npy"
     np.save(oof_p, oof)
+    model_files: list[str] = []
+    model_files_sha256: list[str] = []
+    for sp in fold_splits:
+        f_id = int(sp["fold"])
+        mf = paths.models_dir / f"e01_lightgbm_tweedie_fold_{f_id}.txt"
+        mf.write_text(f"dummy_e01_model_fold_{f_id}", encoding="utf-8")
+        model_files.append(mf.name)
+        model_files_sha256.append(compute_file_sha256(mf))
     meta_p = paths.models_dir / "e01_lightgbm_tweedie_meta.json"
     payload = {
         "exp_id": "E01",
@@ -128,6 +136,10 @@ def _write_fake_e01(
         "fold_wrmsse": [float(val_wrmsse_mean)] * n_folds,
         "metric_version": train_mod.WRMSSE_METRIC_VERSION,
         "structural_zero_version": "disabled",
+        "cache_artifact_contract_version": train_mod.CACHE_ARTIFACT_CONTRACT_VERSION,
+        "save_models": True,
+        "model_files": model_files,
+        "model_files_sha256": model_files_sha256,
         "oof_path": "oof_e01_lightgbm_tweedie.npy",
         "oof_sha256": compute_file_sha256(oof_p),
     }
@@ -926,6 +938,21 @@ def _stamp_v4_mock_context_fingerprints(
             d["context_fingerprint_version"] = train_mod.CONTEXT_FINGERPRINT_VERSION
             d["lgb_params"] = e01_params
             d.update(e01_ctx)
+            if d.get("oof_sha256") is not None:
+                d["cache_artifact_contract_version"] = train_mod.CACHE_ARTIFACT_CONTRACT_VERSION
+                if not d.get("model_files"):
+                    e01_mfiles: list[str] = []
+                    e01_mshas: list[str] = []
+                    for sp in fold_splits:
+                        f_id = int(sp["fold"])
+                        mf = mp.parent / f"e01_{e01_mname}_fold_{f_id}.txt"
+                        if not mf.is_file() or mf.stat().st_size <= 0:
+                            mf.write_text(f"dummy_e01_model_fold_{f_id}", encoding="utf-8")
+                        e01_mfiles.append(mf.name)
+                        e01_mshas.append(compute_file_sha256(mf))
+                    d["save_models"] = True
+                    d["model_files"] = e01_mfiles
+                    d["model_files_sha256"] = e01_mshas
             if sync_e01_scores:
                 oof_p = train_mod._resolve_artifact_path(d.get("oof_path"), mp.parent)
                 if oof_p is not None and oof_p.is_file():
@@ -1019,7 +1046,9 @@ def _stamp_v4_mock_context_fingerprints(
                 mname,
                 mcfg={
                     "l9_dataset": dict(e11_e13_sec.get("l9_dataset", {})),
-                    "l9_lgbm": dict(e11_e13_sec.get("l9_lgbm", {})),
+                    "l9_lgbm": train_mod._canonicalize_lgb_bagging_cfg(
+                        e11_e13_sec.get("l9_lgbm")
+                    ),
                     "event_dist_cap": float(feat_cfg.get("event_dist_cap", 30.0)),
                 },
                 deps=d.get("input_oof_fingerprints"),
@@ -1045,6 +1074,43 @@ def _stamp_v4_mock_context_fingerprints(
             )
         if ctx is not None:
             d["context_fingerprint_version"] = train_mod.CONTEXT_FINGERPRINT_VERSION
+            d["cache_artifact_contract_version"] = train_mod.CACHE_ARTIFACT_CONTRACT_VERSION
+            if eid in {"E10", "E12"}:
+                d.setdefault("save_models", False)
+                if eid == "E12":
+                    d.setdefault("model_files", [])
+            elif not d.get("model_files"):
+                ext = (
+                    ".cbm"
+                    if eid == "E07"
+                    else (
+                        ".ubj"
+                        if eid in {"E08", "E11", "E11-DIR"}
+                        else (".pt" if eid == "E13" else ".txt")
+                    )
+                )
+                slug = train_mod._exp_id_slug(eid)
+                mfiles: list[str] = []
+                mshas: list[str] = []
+                for sp in fold_splits:
+                    f_id = int(sp["fold"])
+                    mf = mp.parent / f"{slug}_{mname}_fold_{f_id}{ext}"
+                    if not mf.is_file() or mf.stat().st_size <= 0:
+                        mf.write_text(f"dummy_{slug}_model_fold_{f_id}", encoding="utf-8")
+                    mfiles.append(mf.name)
+                    mshas.append(compute_file_sha256(mf))
+                d["save_models"] = True
+                d["model_files"] = mfiles
+                d["model_files_sha256"] = mshas
+            if eid == "E09" and not d.get("optuna_study_path"):
+                study_p = mp.parent / "e09_optuna_study.json"
+                if not study_p.is_file():
+                    study_p.write_text(
+                        json.dumps({"exp_id": "E09", "n_trials": 1, "best_params": {}}),
+                        encoding="utf-8",
+                    )
+                d["optuna_study_path"] = study_p.name
+                d["optuna_study_sha256"] = compute_file_sha256(study_p)
             d.update(ctx)
             mp.write_text(json.dumps(d, indent=2), encoding="utf-8")
 
@@ -1102,6 +1168,23 @@ def test_muc13_e10_missing_candidate_e13_missing_e12_and_best_single_updates(
         slug = train_mod._exp_id_slug(exp_id)
         oof_p = paths.models_dir / f"oof_{slug}_{model_name}.npy"
         np.save(oof_p, np.full((n_folds, n_series, horizon), 1.5, dtype=np.float32))
+        ext = (
+            ".cbm"
+            if exp_id == "E07"
+            else (
+                ".ubj"
+                if exp_id in {"E08", "E11", "E11-DIR"}
+                else (".pt" if exp_id == "E13" else ".txt")
+            )
+        )
+        mfiles: list[str] = []
+        mshas: list[str] = []
+        for sp in fold_splits:
+            f_id = int(sp["fold"])
+            mf = paths.models_dir / f"{slug}_{model_name}_fold_{f_id}{ext}"
+            mf.write_text(f"dummy_{slug}_model_fold_{f_id}", encoding="utf-8")
+            mfiles.append(mf.name)
+            mshas.append(compute_file_sha256(mf))
         meta_p = paths.models_dir / (meta_filename or f"{slug}_{model_name}_meta.json")
         payload: dict[str, object] = {
             "exp_id": exp_id,
@@ -1113,10 +1196,22 @@ def test_muc13_e10_missing_candidate_e13_missing_e12_and_best_single_updates(
             "metric_version": train_mod.WRMSSE_METRIC_VERSION,
             "structural_zero_version": train_mod.STRUCTURAL_ZERO_RULE_VERSION,
             "cv_protocol_version": train_mod.TEMPORAL_CV_PROTOCOL_VERSION,
+            "cache_artifact_contract_version": train_mod.CACHE_ARTIFACT_CONTRACT_VERSION,
             "context_fingerprint_version": train_mod.CONTEXT_FINGERPRINT_VERSION,
+            "save_models": True,
+            "model_files": mfiles,
+            "model_files_sha256": mshas,
             "oof_path": oof_p.name,
             "oof_sha256": compute_file_sha256(oof_p),
         }
+        if exp_id == "E09":
+            study_p = paths.models_dir / "e09_optuna_study.json"
+            study_p.write_text(
+                json.dumps({"exp_id": "E09", "n_trials": 1, "best_params": {}}),
+                encoding="utf-8",
+            )
+            payload["optuna_study_path"] = study_p.name
+            payload["optuna_study_sha256"] = compute_file_sha256(study_p)
         if extra:
             payload.update(extra)
         meta_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -1402,26 +1497,50 @@ def test_muc13_e10_distinct_candidate_sets_and_e09_force_cleans_fold_dbs(
         slug = train_mod._exp_id_slug(exp_id)
         oof_p = paths.models_dir / f"oof_{slug}_{model_name}.npy"
         np.save(oof_p, np.full((n_folds, n_series, horizon), fill_val, dtype=np.float32))
-        meta_p = paths.models_dir / f"{slug}_{model_name}_meta.json"
-        meta_p.write_text(
-            json.dumps(
-                {
-                    "exp_id": exp_id,
-                    "model_name": model_name,
-                    "val_wrmsse_mean": score,
-                    "val_wrmsse_std": 0.0,
-                    "fold_wrmsse": [score] * n_folds,
-                    "decision": "keep",
-                    "metric_version": train_mod.WRMSSE_METRIC_VERSION,
-                    "structural_zero_version": train_mod.STRUCTURAL_ZERO_RULE_VERSION,
-                    "cv_protocol_version": train_mod.TEMPORAL_CV_PROTOCOL_VERSION,
-                    "oof_path": oof_p.name,
-                    "oof_sha256": compute_file_sha256(oof_p),
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        ext = (
+            ".cbm"
+            if exp_id == "E07"
+            else (
+                ".ubj"
+                if exp_id in {"E08", "E11", "E11-DIR"}
+                else (".pt" if exp_id == "E13" else ".txt")
+            )
         )
+        mfiles: list[str] = []
+        mshas: list[str] = []
+        for sp in fold_splits:
+            f_id = int(sp["fold"])
+            mf = paths.models_dir / f"{slug}_{model_name}_fold_{f_id}{ext}"
+            mf.write_text(f"dummy_{slug}_model_fold_{f_id}", encoding="utf-8")
+            mfiles.append(mf.name)
+            mshas.append(compute_file_sha256(mf))
+        payload: dict[str, Any] = {
+            "exp_id": exp_id,
+            "model_name": model_name,
+            "val_wrmsse_mean": score,
+            "val_wrmsse_std": 0.0,
+            "fold_wrmsse": [score] * n_folds,
+            "decision": "keep",
+            "metric_version": train_mod.WRMSSE_METRIC_VERSION,
+            "structural_zero_version": train_mod.STRUCTURAL_ZERO_RULE_VERSION,
+            "cv_protocol_version": train_mod.TEMPORAL_CV_PROTOCOL_VERSION,
+            "cache_artifact_contract_version": train_mod.CACHE_ARTIFACT_CONTRACT_VERSION,
+            "save_models": True,
+            "model_files": mfiles,
+            "model_files_sha256": mshas,
+            "oof_path": oof_p.name,
+            "oof_sha256": compute_file_sha256(oof_p),
+        }
+        if exp_id == "E09":
+            study_p = paths.models_dir / "e09_optuna_study.json"
+            study_p.write_text(
+                json.dumps({"exp_id": "E09", "n_trials": 1, "best_params": {}}),
+                encoding="utf-8",
+            )
+            payload["optuna_study_path"] = study_p.name
+            payload["optuna_study_sha256"] = compute_file_sha256(study_p)
+        meta_p = paths.models_dir / f"{slug}_{model_name}_meta.json"
+        meta_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     for eid, mname, sc, fv in [
         ("E02", "lightgbm_tweedie", 0.85, 2.0),

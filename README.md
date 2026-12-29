@@ -22,9 +22,9 @@ Dự án dự báo nhu cầu bán lẻ phân cấp đa cấp độ (**M5 Walmart
   - Lịch đã biết trước tại thời điểm dự báo: `wday`, `month`, `year`, sự kiện (`event_name_*`, `event_type_*`), cờ trợ cấp `snap_CA`, `snap_TX`, `snap_WI`.
   - Giá bán niêm yết hợp lệ theo tuần (`sell_price` theo `(store_id, item_id, wm_yr_wk)`) và biến động giá nhân quả so với quá khứ.
   - Đặc trưng trễ nhân quả của chuỗi bán hàng lịch sử: $\text{lag} \ge 28$ (`28, 35, 42, 56`) và thống kê trượt dịch chuyển tối thiểu $28$ ngày (`roll_mean_{7,28}`, `roll_std_{7,28}`).
-- **Đầu ra ($\hat{y}_{i, t+1:t+28}$):** Doanh số dự báo không âm ($\hat{y} \ge 0$) cho 28 ngày liên tiếp.
+- **Đầu ra ($\hat{y}_{i, T+1:T+28}$):** Doanh số dự báo không âm ($\hat{y} \ge 0$) cho 28 ngày liên tiếp kể từ gốc dự báo $T$.
 - **Ràng buộc tại thời điểm suy luận (*Anti-Leakage L2 & L3.1*):**
-  - Tuyệt đối **không** sử dụng giá trị `sales` trong khoảng $[t-27, t+28]$ khi dự báo trực tiếp chân trời 28 ngày.
+  - Với gốc dự báo $T$ và ngày mục tiêu $t = T + h$ ($1 \le h \le 28$), tuyệt đối **không** sử dụng giá trị `sales` tương lai trong khoảng $(T, T+28]$; mọi lịch sử bán hàng tại hoặc trước gốc dự báo ($\le T$, bao gồm $[T-27, T]$) đều hợp lệ và đã biết tại thời điểm suy luận. Cụ thể, mọi đặc trưng trễ tại ngày mục tiêu $t = T + h$ phải thỏa mãn $t - \text{lag} \le T$ với mọi $1 \le h \le 28 \iff \text{lag} \ge 28$ (ví dụ $\text{lag}=28$ tại $t = T+1$ đọc $T-27 \le T$).
   - Trọng số đô-la doanh thu của WRMSSE **chỉ** được tính trên cửa sổ 28 ngày cuối của **tập huấn luyện** thuộc từng fold CV (`L2`).
   - Tập kiểm thử cuối cùng `d_1914..d_1941` bị khóa hoàn toàn trong suốt Giai đoạn 2–4 (`L1.1`), chỉ mở đúng **1 lần** ở Giai đoạn 5.
 

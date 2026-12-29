@@ -8,8 +8,10 @@ Quy tắc chống rò rỉ chính: niêm phong `d_1914..d_1941` (`L1.1`), chia C
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Sequence
+import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +27,7 @@ from m5_forecasting.config import (
     load_config,
 )
 from m5_forecasting.evaluate import aggregate_hierarchy_levels
+from m5_forecasting.temporal_integrity import validate_nonneg_int_config
 
 RAW_DATA_FILES: tuple[str, ...] = (
     "calendar.csv",
@@ -36,6 +39,7 @@ RAW_DATA_FILES: tuple[str, ...] = (
 
 # Mốc ngày tối đa hợp lệ cho Giai đoạn 2; niêm phong d_1914..d_1941 chống rò rỉ L1.1
 STAGE2_MAX_VALID_DAY: int = 1913
+PRICE_KEY_COLUMNS: tuple[str, str, str] = ("store_id", "item_id", "wm_yr_wk")
 ID_COLUMNS: tuple[str, ...] = (
     "id",
     "item_id",
@@ -167,8 +171,7 @@ def build_temporal_folds(
         raise ValueError(f"n_splits must be >= 1, got {n_splits}")
     if horizon < 1:
         raise ValueError(f"horizon must be >= 1, got {horizon}")
-    if embargo_days < 0:
-        raise ValueError(f"embargo_days must be >= 0, got {embargo_days}")
+    embargo_days = validate_nonneg_int_config(embargo_days, "embargo_days")
     if mode not in ("expanding", "rolling"):
         raise ValueError(f"mode must be 'expanding' or 'rolling', got {mode!r}")
     if mode == "rolling" and (rolling_window_days is None or rolling_window_days < 1):
@@ -364,6 +367,30 @@ def get_folds_schema() -> pa.DataFrameSchema:
     )
 
 
+def _atomic_write_csv(path: Path, df: pd.DataFrame) -> Path:
+    """Ghi DataFrame ra tệp CSV một cách nguyên tử qua tệp tạm cùng thư mục và `os.replace`."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = target.with_name(
+        f"{target.stem}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}{target.suffix}"
+    )
+    tmp_created = False
+    try:
+        with tmp_p.open("x", encoding="utf-8", newline="") as fh:
+            tmp_created = True
+            df.to_csv(fh, index=False)
+            fh.flush()
+        os.replace(tmp_p, target)
+    except BaseException:
+        if tmp_created:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    return target
+
+
 def save_folds(folds_df: pd.DataFrame, output_path: Path) -> Path:
     """Kiểm định schema và lưu bảng chia CV thời gian ra tệp CSV.
 
@@ -376,9 +403,7 @@ def save_folds(folds_df: pd.DataFrame, output_path: Path) -> Path:
     """
     validated = get_folds_schema().validate(folds_df)
     target_path = Path(output_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    validated.to_csv(target_path, index=False)
-    return target_path
+    return _atomic_write_csv(target_path, validated)
 
 
 def _validate_valid_end_day(valid_end_day: int) -> int:
@@ -456,6 +481,176 @@ def _resolve_max_valid_wm_yr_wk(
     raise ValueError(f"Day {target_d!r} not found in calendar_df['d']")
 
 
+def _canonicalize_price_id_col(
+    series: pd.Series,
+    index: pd.Index,
+) -> pd.Series | None:
+    """Chuẩn hóa cột định danh khóa giá (`store_id`/`item_id`) khi cần mà không đổi `prices_df`."""
+    dtype = series.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        cats = dtype.categories
+        if isinstance(cats.dtype, pd.StringDtype):
+            return None
+        cats_str = cats.astype(str)
+        if bool(cats_str.duplicated().any()):
+            return pd.Series(cats_str.to_numpy()[series.cat.codes], index=index, copy=False)
+        return None
+    if isinstance(dtype, pd.StringDtype):
+        return None
+    return series.astype(str)
+
+
+def _canonicalize_price_week_col(
+    series: pd.Series,
+    index: pd.Index,
+    *,
+    context: str,
+) -> pd.Series | None:
+    """Xác thực `wm_yr_wk` là số nguyên không `bool` và chuẩn hóa mà không đổi `prices_df`."""
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype):
+        raise ValueError(
+            f"{context} column 'wm_yr_wk' must be a non-boolean integer dtype, got {dtype}"
+        )
+    if pd.api.types.is_integer_dtype(dtype):
+        return None
+    if pd.api.types.is_float_dtype(dtype):
+        arr = series.to_numpy()
+        if not bool(np.isfinite(arr).all()):
+            raise ValueError(f"{context} column 'wm_yr_wk' contains non-finite values")
+        if not bool(np.array_equal(arr, np.floor(arr))):
+            raise ValueError(
+                f"{context} column 'wm_yr_wk' must contain integer week values, "
+                "got fractional floats"
+            )
+        return pd.Series(arr.astype(np.int64), index=index, copy=False)
+    if isinstance(dtype, pd.CategoricalDtype):
+        cats = dtype.categories
+        if pd.api.types.is_bool_dtype(cats.dtype) or any(
+            isinstance(v, (bool, np.bool_)) for v in cats
+        ):
+            raise ValueError(f"{context} column 'wm_yr_wk' must not contain boolean values")
+        if pd.api.types.is_integer_dtype(cats.dtype):
+            return pd.Series(
+                cats.to_numpy(dtype=np.int64)[series.cat.codes],
+                index=index,
+                copy=False,
+            )
+        if pd.api.types.is_datetime64_any_dtype(cats.dtype) or pd.api.types.is_timedelta64_dtype(
+            cats.dtype
+        ):
+            raise ValueError(
+                f"{context} column 'wm_yr_wk' must be a non-boolean integer dtype, got {dtype}"
+            )
+        try:
+            num_cats = pd.to_numeric(cats, errors="raise")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{context} column 'wm_yr_wk' must contain integer week values"
+            ) from exc
+        if pd.api.types.is_float_dtype(num_cats.dtype):
+            cat_arr = num_cats.to_numpy(dtype=np.float64)
+            if not bool(np.isfinite(cat_arr).all()) or not bool(
+                np.array_equal(cat_arr, np.floor(cat_arr))
+            ):
+                raise ValueError(
+                    f"{context} column 'wm_yr_wk' must contain finite integer week values"
+                )
+            cat_i64 = cat_arr.astype(np.int64)
+        else:
+            cat_i64 = num_cats.to_numpy(dtype=np.int64)
+        return pd.Series(cat_i64[series.cat.codes], index=index, copy=False)
+    if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+        if pd.api.types.is_object_dtype(dtype) and any(
+            isinstance(v, (bool, np.bool_)) for v in pd.unique(series)
+        ):
+            raise ValueError(f"{context} column 'wm_yr_wk' must not contain boolean values")
+        try:
+            num_series = pd.to_numeric(series, errors="raise")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{context} column 'wm_yr_wk' must be a non-boolean integer dtype, got {dtype}"
+            ) from exc
+        if pd.api.types.is_float_dtype(num_series.dtype):
+            arr = num_series.to_numpy(dtype=np.float64)
+            if not bool(np.isfinite(arr).all()) or not bool(np.array_equal(arr, np.floor(arr))):
+                raise ValueError(
+                    f"{context} column 'wm_yr_wk' must contain finite integer week values"
+                )
+            return pd.Series(arr.astype(np.int64), index=index, copy=False)
+        return pd.Series(num_series.to_numpy(dtype=np.int64), index=index, copy=False)
+    raise ValueError(
+        f"{context} column 'wm_yr_wk' must be a non-boolean integer dtype, got {dtype}"
+    )
+
+
+def validate_unique_price_keys(
+    prices_df: pd.DataFrame,
+    *,
+    context: str = "sell_prices",
+) -> None:
+    """Xác thực khóa `(store_id, item_id, wm_yr_wk)` tồn tại, không null và duy nhất.
+
+    Từ chối mọi khóa trùng (kể cả giá giống nhau hay khác nhau) bằng `ValueError` nêu rõ
+    nguyên nhân, số lượng dòng/khóa trùng và tối đa 5 khóa mẫu vi phạm. Không làm thay đổi
+    `prices_df` và tránh cấp phát lớn không cần thiết trên bảng ~6,8 triệu dòng.
+    """
+    if not isinstance(prices_df, pd.DataFrame):
+        raise TypeError(f"{context} must be a pandas DataFrame, got {type(prices_df).__name__}")
+
+    missing_cols = [col for col in PRICE_KEY_COLUMNS if col not in prices_df.columns]
+    if missing_cols:
+        raise ValueError(f"{context} missing required key column(s): {missing_cols}")
+
+    dup_col_names = [col for col in PRICE_KEY_COLUMNS if int((prices_df.columns == col).sum()) > 1]
+    if dup_col_names:
+        raise ValueError(f"{context} contains duplicate column name(s): {dup_col_names}")
+
+    null_cols = [col for col in PRICE_KEY_COLUMNS if bool(prices_df[col].isna().any())]
+    if null_cols:
+        raise ValueError(f"{context} contains null values in key column(s): {null_cols}")
+
+    store_check = _canonicalize_price_id_col(prices_df["store_id"], prices_df.index)
+    item_check = _canonicalize_price_id_col(prices_df["item_id"], prices_df.index)
+    wk_check = _canonicalize_price_week_col(
+        prices_df["wm_yr_wk"],
+        prices_df.index,
+        context=context,
+    )
+
+    if prices_df.empty:
+        return
+
+    if store_check is None and item_check is None and wk_check is None:
+        dup_mask = prices_df.duplicated(subset=list(PRICE_KEY_COLUMNS), keep="first")
+        key_source = prices_df
+    else:
+        check_df = pd.DataFrame(
+            {
+                "store_id": store_check if store_check is not None else prices_df["store_id"],
+                "item_id": item_check if item_check is not None else prices_df["item_id"],
+                "wm_yr_wk": wk_check if wk_check is not None else prices_df["wm_yr_wk"],
+            },
+            copy=False,
+        )
+        dup_mask = check_df.duplicated(subset=list(PRICE_KEY_COLUMNS), keep="first")
+        key_source = check_df
+
+    if bool(dup_mask.any()):
+        dup_row_count = int(dup_mask.sum())
+        dup_keys_df = key_source.loc[dup_mask, list(PRICE_KEY_COLUMNS)].drop_duplicates()
+        dup_key_count = int(len(dup_keys_df))
+        sample_keys = [
+            (str(store_v), str(item_v), int(wk_v))
+            for store_v, item_v, wk_v in dup_keys_df.head(5).itertuples(index=False, name=None)
+        ]
+        raise ValueError(
+            f"Duplicate {context} keys detected on (store_id, item_id, wm_yr_wk): "
+            f"{dup_row_count} duplicate row(s) across {dup_key_count} unique key(s); "
+            f"sample offending keys={sample_keys}"
+        )
+
+
 def _filter_prices_to_valid_window(
     prices_df: pd.DataFrame,
     calendar_df: pd.DataFrame,
@@ -498,6 +693,7 @@ def load_stage2_raw_tables(
 
     get_calendar_schema().validate(calendar_df, lazy=True)
     get_prices_schema().validate(prices_df, lazy=True)
+    validate_unique_price_keys(prices_df, context="sell_prices")
 
     # Cắt giá về đúng tuần tối đa của valid_end_day để tránh thông tin tương lai (L1.1)
     prices_df, _ = _filter_prices_to_valid_window(
@@ -1065,6 +1261,7 @@ def analyze_hierarchy_and_calendar_patterns(
     """
     end_day = _validate_valid_end_day(valid_end_day)
     day_cols, d_nums = _extract_sorted_day_columns(sales_val_df, valid_end_day=end_day)
+    validate_unique_price_keys(prices_df, context="sell_prices")
     filtered_prices, _ = _filter_prices_to_valid_window(
         prices_df,
         calendar_df,
@@ -1334,6 +1531,7 @@ def run_adversarial_validation(
         sub_sales = sales_val_df.reset_index(drop=True)
 
     # Cắt giá đúng tới r_end để ngăn thông tin giá tương lai rò rỉ vào tập so sánh (L1.1)
+    validate_unique_price_keys(prices_df, context="sell_prices")
     filtered_prices, _ = _filter_prices_to_valid_window(
         prices_df,
         calendar_df,
@@ -2119,11 +2317,12 @@ def generate_temporal_folds_artifact(
     cfg = load_config(cv_yaml, base_path=base_yaml if base_yaml.is_file() else None)
 
     cv_cfg = cfg["cv"]
+    embargo_days = validate_nonneg_int_config(cv_cfg["embargo_days"], "cv.embargo_days")
     folds_df = build_temporal_folds(
         day_indices=list(range(1, end_day + 1)),
         n_splits=int(cv_cfg["n_splits"]),
         horizon=int(cv_cfg["horizon"]),
-        embargo_days=int(cv_cfg["embargo_days"]),
+        embargo_days=embargo_days,
         mode=cv_cfg["mode"],
         rolling_window_days=cv_cfg.get("rolling_window_days"),
     )
@@ -2160,9 +2359,7 @@ def validate_locked_folds_frame(
             validation hoặc `fold` thiếu train/val.
     """
     end_day = _validate_valid_end_day(valid_end_day)
-    if int(embargo_days) < 0:
-        raise ValueError(f"embargo_days must be >= 0, got {embargo_days}")
-    embargo = int(embargo_days)
+    embargo = validate_nonneg_int_config(embargo_days, "embargo_days")
 
     validated = get_folds_schema().validate(folds_df)
     if validated.empty:
@@ -2257,8 +2454,18 @@ def prepare_dataset(
         valid_end_day=end_day,
     )
 
-    cv_cfg = cfg.get("cv", {})
-    embargo_days = int(cv_cfg.get("embargo_days", 0))
+    cv_cfg = cfg.get("cv")
+    if cv_cfg is None:
+        cv_cfg = {}
+    if not isinstance(cv_cfg, Mapping):
+        raise ValueError(
+            f"config['cv'] must be a mapping when provided, got {type(cv_cfg).__name__}"
+        )
+    embargo_days = (
+        validate_nonneg_int_config(cv_cfg["embargo_days"], "cv.embargo_days")
+        if "embargo_days" in cv_cfg
+        else 0
+    )
     folds_filename = str(cv_cfg.get("folds_filename", "folds.csv"))
     folds_path = resolved_paths.processed_data_dir / folds_filename
 
