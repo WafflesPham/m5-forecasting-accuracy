@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import contextvars
+import csv
 import gc
 import hashlib
+import io
 import json
 import math
 import os
@@ -34,7 +36,7 @@ import time
 import uuid
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -508,6 +510,513 @@ class ExperimentRecord:
     delta_wrmsse: float | None = None
 
 
+class CsvCorruptionError(ValueError):
+    """Ngoại lệ khi phát hiện nội dung/cấu trúc `experiments.csv` bị hỏng."""
+
+
+EXPERIMENT_RECORD_COLUMNS: tuple[str, ...] = tuple(f.name for f in fields(ExperimentRecord))
+_INVALID_EXP_ID_TOKENS: frozenset[str] = frozenset({"", "nan", "none", "null", "na"})
+_DEFER_CSV_SYNC_TO_SUITE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_DEFER_CSV_SYNC_TO_SUITE", default=False
+)
+
+
+def _validate_exp_id(raw_id: Any) -> str:
+    """Xác thực `exp_id` nghiêm ngặt: chuỗi sạch, không khoảng trắng đệm, không token rác."""
+    if not isinstance(raw_id, str):
+        raise CsvCorruptionError(
+            f"Invalid exp_id type: expected str, got {type(raw_id).__name__}"
+        )
+    if raw_id != raw_id.strip():
+        raise CsvCorruptionError(
+            f"Invalid exp_id with leading/trailing whitespace: {raw_id!r}"
+        )
+    if not raw_id or any(ch in raw_id for ch in ("\x00", "\r", "\n", "\t")):
+        raise CsvCorruptionError(f"Invalid exp_id characters: {raw_id!r}")
+    if raw_id.lower() in _INVALID_EXP_ID_TOKENS:
+        raise CsvCorruptionError(f"Disallowed placeholder exp_id: {raw_id!r}")
+    return raw_id
+
+
+def _validate_experiment_record(record: ExperimentRecord) -> None:
+    """Kiểm định tính hợp lệ toàn bộ 12 trường của `ExperimentRecord` trước khi ghi CSV."""
+    _validate_exp_id(record.exp_id)
+    for fname, s_val in (
+        ("hypothesis", record.hypothesis),
+        ("model_name", record.model_name),
+        ("notes", record.notes),
+    ):
+        if not isinstance(s_val, str) or "\x00" in s_val:
+            raise ValueError(f"Invalid {fname} in ExperimentRecord({record.exp_id!r})")
+
+    for fname, num_val in (
+        ("val_wrmsse_mean", record.val_wrmsse_mean),
+        ("val_wrmsse_std", record.val_wrmsse_std),
+    ):
+        if (
+            isinstance(num_val, (bool, np.bool_))
+            or not isinstance(num_val, (int, float, np.number))
+            or not math.isfinite(float(num_val))
+            or float(num_val) < 0.0
+        ):
+            raise ValueError(
+                f"Invalid {fname}={num_val!r} in ExperimentRecord({record.exp_id!r})"
+            )
+
+    if record.train_time_sec is not None:
+        if (
+            isinstance(record.train_time_sec, (bool, np.bool_))
+            or not isinstance(record.train_time_sec, (int, float, np.number))
+            or not math.isfinite(float(record.train_time_sec))
+            or float(record.train_time_sec) < 0.0
+        ):
+            raise ValueError(
+                f"Invalid train_time_sec={record.train_time_sec!r} in "
+                f"ExperimentRecord({record.exp_id!r})"
+            )
+
+    if record.peak_ram_mb is not None:
+        if (
+            isinstance(record.peak_ram_mb, (bool, np.bool_))
+            or not isinstance(record.peak_ram_mb, (int, float, np.number))
+            or not math.isfinite(float(record.peak_ram_mb))
+            or float(record.peak_ram_mb) <= 0.0
+        ):
+            raise ValueError(
+                f"Invalid peak_ram_mb={record.peak_ram_mb!r} in "
+                f"ExperimentRecord({record.exp_id!r})"
+            )
+
+    if record.decision not in ("keep", "discard", "baseline"):
+        raise ValueError(
+            f"Invalid decision={record.decision!r} in ExperimentRecord({record.exp_id!r})"
+        )
+
+    if record.reference_exp_id is not None:
+        if (
+            not isinstance(record.reference_exp_id, str)
+            or record.reference_exp_id.strip() == ""
+            or "\x00" in record.reference_exp_id
+        ):
+            raise ValueError(
+                f"Invalid reference_exp_id={record.reference_exp_id!r} in "
+                f"ExperimentRecord({record.exp_id!r})"
+            )
+
+    if record.reference_wrmsse is not None:
+        if (
+            isinstance(record.reference_wrmsse, (bool, np.bool_))
+            or not isinstance(record.reference_wrmsse, (int, float, np.number))
+            or not math.isfinite(float(record.reference_wrmsse))
+            or float(record.reference_wrmsse) < 0.0
+        ):
+            raise ValueError(
+                f"Invalid reference_wrmsse={record.reference_wrmsse!r} in "
+                f"ExperimentRecord({record.exp_id!r})"
+            )
+
+    if record.delta_wrmsse is not None:
+        if (
+            isinstance(record.delta_wrmsse, (bool, np.bool_))
+            or not isinstance(record.delta_wrmsse, (int, float, np.number))
+            or not math.isfinite(float(record.delta_wrmsse))
+        ):
+            raise ValueError(
+                f"Invalid delta_wrmsse={record.delta_wrmsse!r} in "
+                f"ExperimentRecord({record.exp_id!r})"
+            )
+
+
+def _has_unclosed_rfc4180_quote(text: str) -> bool:
+    """Kiểm tra dấu ngoặc kép chưa đóng tới EOF theo quy tắc thoát `\"\"` RFC-4180."""
+    in_quotes = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            if in_quotes and i + 1 < n and text[i + 1] == '"':
+                i += 2
+                continue
+            in_quotes = not in_quotes
+        i += 1
+    return in_quotes
+
+
+def _parse_strict_csv_float(
+    raw: str,
+    *,
+    field_name: str,
+    allow_none: bool,
+    min_val: float | None = None,
+    strict_gt_zero: bool = False,
+) -> float | None:
+    """Phân tích ô số thực CSV chặt chẽ (từ chối `NaN`/`Inf`/`bool`/`na`, giữ `0.0` vs `""`)."""
+    s = raw.strip()
+    if s == "":
+        if allow_none:
+            return None
+        raise CsvCorruptionError(f"Missing required float field {field_name!r}")
+    if s.lower() in {
+        "nan",
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+        "true",
+        "false",
+        "none",
+        "null",
+        "na",
+    }:
+        raise CsvCorruptionError(f"Invalid float token {raw!r} in field {field_name!r}")
+    try:
+        val = float(s)
+    except (TypeError, ValueError) as exc:
+        raise CsvCorruptionError(
+            f"Unparseable float {raw!r} in field {field_name!r}"
+        ) from exc
+    if not math.isfinite(val):
+        raise CsvCorruptionError(f"Non-finite float {raw!r} in field {field_name!r}")
+    if min_val is not None and val < min_val:
+        raise CsvCorruptionError(
+            f"Out-of-range float {val!r} < {min_val!r} in field {field_name!r}"
+        )
+    if strict_gt_zero and val <= 0.0:
+        raise CsvCorruptionError(
+            f"Non-positive float {val!r} in field {field_name!r} (expected > 0)"
+        )
+    return val
+
+
+def _parse_experiment_record_row(raw_row: Sequence[str]) -> ExperimentRecord:
+    """Phân tích 1 dòng CSV chuẩn 12 cột sang `ExperimentRecord` (giữ nguyên chuỗi `'N/A'`)."""
+    if len(raw_row) != len(EXPERIMENT_RECORD_COLUMNS):
+        raise CsvCorruptionError(
+            f"Expected {len(EXPERIMENT_RECORD_COLUMNS)} columns, got {len(raw_row)}"
+        )
+    for cell in raw_row:
+        if "\x00" in cell:
+            raise CsvCorruptionError("Unexpected NUL byte in CSV cell")
+
+    exp_id = _validate_exp_id(raw_row[0])
+    hypothesis = raw_row[1]
+    model_name = raw_row[2]
+    val_wrmsse_mean = _parse_strict_csv_float(
+        raw_row[3], field_name="val_wrmsse_mean", allow_none=False, min_val=0.0
+    )
+    val_wrmsse_std = _parse_strict_csv_float(
+        raw_row[4], field_name="val_wrmsse_std", allow_none=False, min_val=0.0
+    )
+    assert val_wrmsse_mean is not None and val_wrmsse_std is not None
+    train_time_sec = _parse_strict_csv_float(
+        raw_row[5], field_name="train_time_sec", allow_none=True, min_val=0.0
+    )
+    peak_ram_mb = _parse_strict_csv_float(
+        raw_row[6],
+        field_name="peak_ram_mb",
+        allow_none=True,
+        min_val=0.0,
+        strict_gt_zero=True,
+    )
+    decision_raw = raw_row[7]
+    if decision_raw not in ("keep", "discard", "baseline"):
+        raise CsvCorruptionError(f"Invalid decision value {decision_raw!r}")
+    decision: Literal["keep", "discard", "baseline"] = decision_raw  # type: ignore[assignment]
+    notes = raw_row[8]
+    ref_id_raw = raw_row[9]
+    reference_exp_id = None if ref_id_raw.strip() == "" else ref_id_raw
+    reference_wrmsse = _parse_strict_csv_float(
+        raw_row[10], field_name="reference_wrmsse", allow_none=True, min_val=0.0
+    )
+    delta_wrmsse = _parse_strict_csv_float(
+        raw_row[11], field_name="delta_wrmsse", allow_none=True
+    )
+    return ExperimentRecord(
+        exp_id=exp_id,
+        hypothesis=hypothesis,
+        model_name=model_name,
+        val_wrmsse_mean=val_wrmsse_mean,
+        val_wrmsse_std=val_wrmsse_std,
+        train_time_sec=train_time_sec,
+        peak_ram_mb=peak_ram_mb,
+        decision=decision,
+        notes=notes,
+        reference_exp_id=reference_exp_id,
+        reference_wrmsse=reference_wrmsse,
+        delta_wrmsse=delta_wrmsse,
+    )
+
+
+def _read_experiments_csv_strict(csv_path: Path) -> dict[str, Any]:
+    """Đọc & kiểm định `experiments.csv` bằng `csv.reader`; lan truyền nguyên vẹn `OSError`."""
+
+    def _ret(
+        status: str,
+        records: list[ExperimentRecord] | None = None,
+        *,
+        has_corrupt_rows: bool = False,
+        has_duplicate_ids: bool = False,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "records": records or [],
+            "has_corrupt_rows": bool(has_corrupt_rows),
+            "has_duplicate_ids": bool(has_duplicate_ids),
+            "reason": reason,
+        }
+
+    try:
+        st = csv_path.stat()
+    except FileNotFoundError:
+        return _ret("missing", reason="file_not_found")
+
+    if st.st_size == 0:
+        return _ret("empty", reason="zero_byte_file")
+
+    raw_bytes = csv_path.read_bytes()
+    if b"\x00" in raw_bytes or raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return _ret("corrupt_binary", reason="nul_or_utf16_bom")
+
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        return _ret("corrupt_encoding", reason=f"utf8_decode_error: {exc}")
+
+    if not text.strip():
+        return _ret("empty", reason="whitespace_only")
+
+    if _has_unclosed_rfc4180_quote(text):
+        return _ret("corrupt_syntax", reason="unclosed_rfc4180_quote")
+
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline=""), dialect="excel", strict=True))
+    except csv.Error as exc:
+        return _ret("corrupt_syntax", reason=f"csv_reader_error: {exc}")
+
+    if not rows:
+        return _ret("empty", reason="no_rows")
+
+    header = rows[0]
+    if len(set(header)) != len(header) or tuple(header) != EXPERIMENT_RECORD_COLUMNS:
+        return _ret("corrupt_schema", reason=f"invalid_header: {header!r}")
+
+    valid_records: list[ExperimentRecord] = []
+    has_corrupt_rows = False
+    seen_ids: set[str] = set()
+    has_duplicate_ids = False
+    for raw_row in rows[1:]:
+        try:
+            rec = _parse_experiment_record_row(raw_row)
+        except CsvCorruptionError:
+            has_corrupt_rows = True
+            continue
+        if rec.exp_id in seen_ids:
+            has_duplicate_ids = True
+        seen_ids.add(rec.exp_id)
+        valid_records.append(rec)
+
+    return _ret(
+        "ok",
+        valid_records,
+        has_corrupt_rows=has_corrupt_rows,
+        has_duplicate_ids=has_duplicate_ids,
+        reason="ok",
+    )
+
+
+def _records_to_canonical_dataframe(
+    records: Sequence[ExperimentRecord],
+) -> pd.DataFrame:
+    """Chuyển danh sách `ExperimentRecord` sang DataFrame đúng 12 cột chuẩn."""
+    rows = [asdict(r) for r in records]
+    return pd.DataFrame(rows, columns=list(EXPERIMENT_RECORD_COLUMNS))
+
+
+def _experiment_records_equal(
+    a: ExperimentRecord,
+    b: ExperimentRecord,
+    *,
+    tol: float = 1e-6,
+) -> bool:
+    """So khớp chính xác từng trường chuỗi và sai số `<= tol` cho các trường số thực."""
+    if (
+        a.exp_id != b.exp_id
+        or a.hypothesis != b.hypothesis
+        or a.model_name != b.model_name
+        or a.decision != b.decision
+        or a.notes != b.notes
+        or a.reference_exp_id != b.reference_exp_id
+    ):
+        return False
+
+    for va, vb in (
+        (a.val_wrmsse_mean, b.val_wrmsse_mean),
+        (a.val_wrmsse_std, b.val_wrmsse_std),
+    ):
+        if (
+            not math.isfinite(float(va))
+            or not math.isfinite(float(vb))
+            or abs(float(va) - float(vb)) > tol
+        ):
+            return False
+
+    for va_opt, vb_opt in (
+        (a.train_time_sec, b.train_time_sec),
+        (a.peak_ram_mb, b.peak_ram_mb),
+        (a.reference_wrmsse, b.reference_wrmsse),
+        (a.delta_wrmsse, b.delta_wrmsse),
+    ):
+        if (va_opt is None) != (vb_opt is None):
+            return False
+        if va_opt is not None and vb_opt is not None:
+            if (
+                not math.isfinite(float(va_opt))
+                or not math.isfinite(float(vb_opt))
+                or abs(float(va_opt) - float(vb_opt)) > tol
+            ):
+                return False
+
+    return True
+
+
+def _format_e00_notes(e00_data: Mapping[str, Any]) -> str:
+    """Dựng chuỗi `notes` chuẩn cho `E00` từ metadata mà không phụ thuộc `notes` trên đĩa."""
+    seasonality = e00_data.get("seasonality", 7)
+    fb_s = e00_data.get("fallback_seasonality", 28)
+    fb_mean_raw = e00_data.get("fallback_val_wrmsse_mean")
+    fb_std_raw = e00_data.get("fallback_val_wrmsse_std")
+    fb_tag = ""
+    if is_valid_finite_nonneg_number(fb_mean_raw) and is_valid_finite_nonneg_number(
+        fb_std_raw
+    ):
+        fb_tag = f" WRMSSE={float(fb_mean_raw):.6f}+/-{float(fb_std_raw):.6f}"
+    raw_folds = e00_data.get("fold_wrmsse") or []
+    folds_fmt = [round(float(v), 4) for v in raw_folds]
+    return (
+        f"Tier-1 Non-ML Proxy (s={seasonality}); ref s={fb_s}{fb_tag}; "
+        f"folds={folds_fmt}"
+    )
+
+
+def _build_e00_experiment_record(
+    e00_data: Mapping[str, Any],
+    *,
+    notes_override: str | None = None,
+) -> ExperimentRecord:
+    """Dựng `ExperimentRecord` chuẩn cho `E00` (luôn giữ `decision='baseline'` và `notes`)."""
+    payload = dict(e00_data)
+    if notes_override is not None:
+        payload["notes"] = str(notes_override)
+    elif not (isinstance(payload.get("notes"), str) and payload["notes"].strip()):
+        payload["notes"] = _format_e00_notes(payload)
+    payload["decision"] = "baseline"
+    return _build_experiment_record_from_meta("E00", payload)
+
+
+def _reconcile_experiments_csv(
+    csv_path: Path,
+    verified_records: Sequence[ExperimentRecord],
+    *,
+    full_suite: bool,
+) -> bool:
+    """Đối chiếu an toàn `experiments.csv` với tập bản ghi thẩm quyền; trả về `True` nếu có ghi."""
+    if not verified_records:
+        raise ValueError("verified_records must not be empty when reconciling experiments.csv")
+    seen_verified: set[str] = set()
+    for rec in verified_records:
+        _validate_experiment_record(rec)
+        if rec.exp_id in seen_verified:
+            raise ValueError(
+                f"Duplicate exp_id {rec.exp_id!r} in verified_records for CSV reconciliation"
+            )
+        seen_verified.add(rec.exp_id)
+
+    target_csv = Path(csv_path)
+    parsed = _read_experiments_csv_strict(target_csv)
+    status = parsed["status"]
+    valid_records: list[ExperimentRecord] = list(parsed["records"])
+    has_corrupt_rows = bool(parsed["has_corrupt_rows"])
+    has_duplicate_ids = bool(parsed["has_duplicate_ids"])
+    reason = str(parsed["reason"])
+
+    is_corrupt = (
+        status in {"corrupt_binary", "corrupt_encoding", "corrupt_syntax", "corrupt_schema"}
+        or has_corrupt_rows
+    )
+    if full_suite:
+        is_multi_record = status == "ok" and len(valid_records) >= 2
+        if is_corrupt and len(verified_records) < 2:
+            raise CsvCorruptionError(
+                f"Refusing to overwrite corrupt experiments CSV at {target_csv} ({reason}) "
+                f"with only {len(verified_records)} verified record(s)."
+            )
+        if is_multi_record and len(verified_records) < 2:
+            raise ValueError(
+                f"Refusing to overwrite multi-record experiments CSV at {target_csv} "
+                f"({len(valid_records)} records) with only {len(verified_records)} "
+                "verified record(s)."
+            )
+        if is_corrupt:
+            warnings.warn(
+                f"Reconciling corrupt experiments CSV at {target_csv} "
+                f"(status={status}, has_corrupt_rows={has_corrupt_rows}, reason={reason}) "
+                f"from {len(verified_records)} verified authoritative records.",
+                UserWarning,
+                stacklevel=2,
+            )
+        target_records = list(verified_records)
+    else:
+        if is_corrupt:
+            raise CsvCorruptionError(
+                f"Refusing partial-suite overwrite of corrupt experiments CSV at {target_csv} "
+                f"(status={status}, has_corrupt_rows={has_corrupt_rows}, reason={reason})."
+            )
+        if status in {"missing", "empty"}:
+            target_records = list(verified_records)
+        else:
+            verified_by_id = {r.exp_id: r for r in verified_records}
+            latest_valid_by_id: dict[str, ExperimentRecord] = {}
+            ordered_existing_ids: list[str] = []
+            for r in valid_records:
+                if r.exp_id not in latest_valid_by_id:
+                    ordered_existing_ids.append(r.exp_id)
+                latest_valid_by_id[r.exp_id] = r
+
+            target_records = []
+            placed_ids: set[str] = set()
+            for eid in ordered_existing_ids:
+                if eid in verified_by_id:
+                    target_records.append(verified_by_id[eid])
+                else:
+                    target_records.append(latest_valid_by_id[eid])
+                placed_ids.add(eid)
+            for r in verified_records:
+                if r.exp_id not in placed_ids:
+                    target_records.append(r)
+                    placed_ids.add(r.exp_id)
+
+    if (
+        status == "ok"
+        and not has_corrupt_rows
+        and not has_duplicate_ids
+        and len(valid_records) == len(target_records)
+        and all(
+            _experiment_records_equal(actual, target)
+            for actual, target in zip(valid_records, target_records)
+        )
+    ):
+        return False
+
+    target_csv.parent.mkdir(parents=True, exist_ok=True)
+    out_df = _records_to_canonical_dataframe(target_records)
+    _atomic_write_csv(target_csv, out_df)
+    return True
+
+
 class SeasonalNaiveBaseline(BaseEstimator, RegressorMixin):
     """Mô hình nền phi-ML Tầng 1 theo quy luật mùa vụ ngây thơ (Seasonal Naive).
 
@@ -778,6 +1287,13 @@ class PeakRamTracker:
 
     def __exit__(self, *_args: Any) -> None:
         self.stop()
+
+    def mark_partial_resumed(self) -> None:
+        """Đánh dấu tiến độ resume một phần; giữ `_observed_peak_mb` làm cận dưới."""
+        with self._lock:
+            self._partial_resumed = True
+            self.peak_mb = None
+            self.ram_status = "partial_resumed"
 
     def merge_resumed_fold_ram(self, fold_peak_mb: Any) -> None:
         """Hợp nhất đỉnh RAM từ fold checkpoint khi resume; thiếu/lỗi -> `partial_resumed`."""
@@ -1464,33 +1980,38 @@ def log_experiment(
     Ngoại lệ:
         ImportError: Khi `use_mlflow=True` nhưng môi trường chưa cài `mlflow`.
     """
+    _validate_experiment_record(record)
     csv_path = Path(log_csv_path)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    row_df = pd.DataFrame([asdict(record)])
-    if replace_existing and csv_path.is_file() and csv_path.stat().st_size > 0:
-        existing_df = pd.read_csv(csv_path)
-        if "exp_id" in existing_df.columns:
-            match_mask = existing_df["exp_id"].astype(str) == str(record.exp_id)
-            if match_mask.any():
-                # Thay thế tại vị trí xuất hiện đầu tiên và loại bỏ mọi dòng trùng `exp_id`.
-                first_pos = int(np.flatnonzero(match_mask.to_numpy())[0])
-                kept_before = existing_df.iloc[:first_pos]
-                kept_after = existing_df.iloc[first_pos + 1 :]
-                kept_after = kept_after.loc[
-                    kept_after["exp_id"].astype(str) != str(record.exp_id)
+    parsed = _read_experiments_csv_strict(csv_path)
+    status = parsed["status"]
+    if status in {"missing", "empty"}:
+        out_records = [record]
+    elif status == "ok" and not parsed["has_corrupt_rows"]:
+        existing_records: list[ExperimentRecord] = list(parsed["records"])
+        if replace_existing:
+            first_pos = next(
+                (idx for idx, r in enumerate(existing_records) if r.exp_id == record.exp_id),
+                None,
+            )
+            if first_pos is not None:
+                kept_after = [
+                    r for r in existing_records[first_pos + 1 :] if r.exp_id != record.exp_id
                 ]
-                combined = pd.concat([kept_before, row_df, kept_after], ignore_index=True)
+                out_records = [*existing_records[:first_pos], record, *kept_after]
             else:
-                combined = pd.concat([existing_df, row_df], ignore_index=True)
+                out_records = [*existing_records, record]
         else:
-            combined = pd.concat([existing_df, row_df], ignore_index=True)
-        _atomic_write_csv(csv_path, combined)
-    elif csv_path.is_file() and csv_path.stat().st_size > 0:
-        existing_df = pd.read_csv(csv_path)
-        combined = pd.concat([existing_df, row_df], ignore_index=True)
-        _atomic_write_csv(csv_path, combined)
+            out_records = [*existing_records, record]
     else:
-        _atomic_write_csv(csv_path, row_df)
+        raise CsvCorruptionError(
+            f"Refusing to mutate corrupt experiments CSV at {csv_path} "
+            f"(status={status}, has_corrupt_rows={parsed['has_corrupt_rows']}, "
+            f"reason={parsed['reason']})."
+        )
+
+    out_df = _records_to_canonical_dataframe(out_records)
+    _atomic_write_csv(csv_path, out_df)
 
     if use_mlflow:
         try:
@@ -1642,6 +2163,8 @@ def _resolve_participating_dependencies(
 
     def _cand_to_exp_id(cand_name: str) -> str:
         s = str(cand_name).strip()
+        if not s:
+            return ""
         if ancestor_metas and s in ancestor_metas:
             return s
         return s.split("_", 1)[0]
@@ -1653,20 +2176,27 @@ def _resolve_participating_dependencies(
 
     if eid == "E10":
         raw_cands = meta.get("candidate_names")
+        cand_ids: list[str] = []
         if raw_cands is None:
-            cand_names: list[str] = []
+            pass
         elif isinstance(raw_cands, Sequence) and not isinstance(raw_cands, (str, bytes)):
-            cand_names = [str(c) for c in raw_cands]
+            for c in raw_cands:
+                if not isinstance(c, str) or not c.strip():
+                    dep_status = CheckStatus.INVALID.value
+                    cand_ids.append("")
+                else:
+                    cid = _cand_to_exp_id(c)
+                    if not cid:
+                        dep_status = CheckStatus.INVALID.value
+                    cand_ids.append(cid)
         else:
-            cand_names = []
             dep_status = CheckStatus.INVALID.value
 
-        cand_ids = [_cand_to_exp_id(c) for c in cand_names]
         eff_n_folds, fold_meta_invalid = _infer_expected_n_folds(
             meta,
             ancestor_metas=ancestor_metas,
             expected_n_folds=expected_n_folds,
-            candidate_ids=cand_ids,
+            candidate_ids=[c for c in cand_ids if c],
         )
         if fold_meta_invalid:
             dep_status = CheckStatus.INVALID.value
@@ -1706,7 +2236,7 @@ def _resolve_participating_dependencies(
                                 break
                             w_abs = abs(float(wk))
                             row_abs_sum += w_abs
-                            if cid in {"E00", eid}:
+                            if not cid or cid in {"E00", eid}:
                                 continue
                             non_self_abs_sum += w_abs
                             if w_abs > 1e-12 and cid not in seen_cv:
@@ -1721,7 +2251,7 @@ def _resolve_participating_dependencies(
                         dep_status = CheckStatus.INVALID.value
             else:
                 participating_cv_ancestors = list(
-                    dict.fromkeys(c for c in cand_ids if c not in {"E00", eid})
+                    dict.fromkeys(c for c in cand_ids if c and c not in {"E00", eid})
                 )
                 if len(participating_cv_ancestors) == 0:
                     dep_status = CheckStatus.NOT_MEASURED.value
@@ -1730,7 +2260,13 @@ def _resolve_participating_dependencies(
         seen_srv: set[str] = set()
         if isinstance(cons_w, Mapping):
             for cname, wk in cons_w.items():
-                cid = _cand_to_exp_id(str(cname))
+                if not isinstance(cname, str) or not cname.strip():
+                    dep_status = CheckStatus.INVALID.value
+                    continue
+                cid = _cand_to_exp_id(cname)
+                if not cid:
+                    dep_status = CheckStatus.INVALID.value
+                    continue
                 if cid in {"E00", eid}:
                     continue
                 if (
@@ -1745,7 +2281,7 @@ def _resolve_participating_dependencies(
                     serving_consensus_ancestors.append(cid)
         elif isinstance(cons_w, Sequence) and not isinstance(cons_w, (str, bytes)):
             for k, cid in enumerate(cand_ids):
-                if cid in {"E00", eid} or k >= len(cons_w):
+                if not cid or cid in {"E00", eid} or k >= len(cons_w):
                     continue
                 wk = cons_w[k]
                 if (
@@ -1765,7 +2301,9 @@ def _resolve_participating_dependencies(
             else cand_ids
         )
         full_suite_candidates = list(
-            dict.fromkeys(str(c) for c in src_full if str(c) not in {"E00", eid})
+            dict.fromkeys(
+                str(c) for c in src_full if str(c).strip() and str(c) not in {"E00", eid}
+            )
         )
     elif eid in {"E12", "E13"}:
         participating_cv_ancestors = ["E08"]
@@ -1838,7 +2376,60 @@ def compute_experiment_runtime_breakdown(
             return None, CheckStatus.INVALID.value
         return None, CheckStatus.NOT_MEASURED.value
 
+    def _extract_step_obs_rt(m: Mapping[str, Any]) -> tuple[float | None, bool]:
+        vals: list[float] = []
+        if (
+            "observed_step_runtime_sec" in m
+            and m.get("observed_step_runtime_sec") is not None
+        ):
+            v_top = _parse_valid_nonneg_float(m.get("observed_step_runtime_sec"))
+            if v_top is None:
+                return None, True
+            vals.append(v_top)
+        rb_m = m.get("runtime_breakdown")
+        if (
+            isinstance(rb_m, Mapping)
+            and "observed_step_wall_clock_sec" in rb_m
+            and rb_m.get("observed_step_wall_clock_sec") is not None
+        ):
+            v_rb = _parse_valid_nonneg_float(rb_m.get("observed_step_wall_clock_sec"))
+            if v_rb is None:
+                return None, True
+            vals.append(v_rb)
+        if vals:
+            return float(max(vals)), False
+
+        raw_st = m.get("runtime_status")
+        st_l = str(raw_st).strip().lower() if raw_st is not None else ""
+        if st_l == "invalid" or (st_l and st_l not in _VALID_RESOURCE_STATUS_STRINGS):
+            return None, False
+        raw_rt = m.get("train_time_sec")
+        if raw_rt is None and "train_time_sec" not in m and isinstance(rb_m, Mapping):
+            raw_rt = rb_m.get("measured_step_wall_clock_sec")
+        if raw_rt is not None:
+            parsed_rt = _parse_valid_nonneg_float(raw_rt)
+            if parsed_rt is not None:
+                return parsed_rt, False
+        return None, False
+
     step_rt, step_st = _extract_step_rt(meta)
+    step_obs_rt, step_obs_invalid = _extract_step_obs_rt(meta)
+    if step_obs_invalid:
+        step_st = CheckStatus.INVALID.value
+        step_rt = None
+    eff_step_obs_rt: float | None = (
+        None
+        if step_obs_invalid
+        else (
+            float(max(step_rt, step_obs_rt))
+            if (step_rt is not None and step_st == "measured" and step_obs_rt is not None)
+            else (
+                step_rt
+                if (step_rt is not None and step_st == "measured")
+                else step_obs_rt
+            )
+        )
+    )
 
     prep_sec: float | None = None
     prep_add = 0.0
@@ -1936,6 +2527,7 @@ def compute_experiment_runtime_breakdown(
             (not prep_valid)
             or (not io_valid)
             or (step_st == CheckStatus.INVALID.value)
+            or step_obs_invalid
             or (check_dep_status and dep_status == CheckStatus.INVALID.value)
         )
         has_unmeasured = (
@@ -1947,7 +2539,11 @@ def compute_experiment_runtime_breakdown(
         )
         observed_parts: list[float] = []
         if step_rt is not None and step_st == "measured":
-            observed_parts.append(step_rt)
+            observed_parts.append(
+                float(max(step_rt, step_obs_rt)) if step_obs_rt is not None else step_rt
+            )
+        elif not step_obs_invalid and step_obs_rt is not None:
+            observed_parts.append(step_obs_rt)
         if prep_valid and not prep_missing and prep_sec is not None:
             observed_parts.append(prep_sec)
         if io_valid and io_sec is not None:
@@ -1970,13 +2566,20 @@ def compute_experiment_runtime_breakdown(
                 has_unmeasured = True
                 continue
             a_rt, a_st = _extract_step_rt(am)
-            if a_st == CheckStatus.INVALID.value:
+            a_obs_rt, a_obs_invalid = _extract_step_obs_rt(am)
+            if a_obs_invalid or a_st == CheckStatus.INVALID.value:
                 has_invalid = True
+                if not a_obs_invalid and a_obs_rt is not None:
+                    observed_parts.append(a_obs_rt)
             elif a_rt is None or a_st != "measured":
                 has_unmeasured = True
+                if a_obs_rt is not None:
+                    observed_parts.append(a_obs_rt)
             else:
                 total += a_rt
-                observed_parts.append(a_rt)
+                observed_parts.append(
+                    float(max(a_rt, a_obs_rt)) if a_obs_rt is not None else a_rt
+                )
         observed_total = float(sum(observed_parts)) if observed_parts else None
         if has_invalid:
             return None, observed_total, CheckStatus.INVALID.value
@@ -1995,6 +2598,7 @@ def compute_experiment_runtime_breakdown(
     )
     return {
         "measured_step_wall_clock_sec": step_rt,
+        "observed_step_wall_clock_sec": eff_step_obs_rt,
         "cv_reproduction_runtime_sec": cv_repro_rt,
         "observed_cv_runtime_sec": obs_cv_rt,
         "serving_consensus_runtime_sec": serving_rt,
@@ -2072,7 +2676,60 @@ def compute_experiment_ram_breakdown(
         val, st, _ = _extract_ram_val(raw_ram, m.get("ram_status"), required=True)
         return val, st
 
+    def _extract_step_obs_ram(m: Mapping[str, Any]) -> tuple[float | None, bool]:
+        vals: list[float] = []
+        if (
+            "observed_step_peak_ram_mb" in m
+            and m.get("observed_step_peak_ram_mb") is not None
+        ):
+            v_top = _parse_valid_pos_float(m.get("observed_step_peak_ram_mb"))
+            if v_top is None:
+                return None, True
+            vals.append(v_top)
+        rb_m = m.get("ram_breakdown")
+        if (
+            isinstance(rb_m, Mapping)
+            and "observed_step_peak_ram_mb" in rb_m
+            and rb_m.get("observed_step_peak_ram_mb") is not None
+        ):
+            v_rb = _parse_valid_pos_float(rb_m.get("observed_step_peak_ram_mb"))
+            if v_rb is None:
+                return None, True
+            vals.append(v_rb)
+        if vals:
+            return float(max(vals)), False
+
+        raw_st = m.get("ram_status")
+        st_l = str(raw_st).strip().lower() if raw_st is not None else ""
+        if st_l == "invalid" or (st_l and st_l not in _VALID_RESOURCE_STATUS_STRINGS):
+            return None, False
+        raw_ram = m.get("peak_ram_mb")
+        if raw_ram is None and "peak_ram_mb" not in m and isinstance(rb_m, Mapping):
+            raw_ram = rb_m.get("step_peak_ram_mb")
+        if raw_ram is not None:
+            parsed_ram = _parse_valid_pos_float(raw_ram)
+            if parsed_ram is not None:
+                return parsed_ram, False
+        return None, False
+
     step_ram, step_st = _extract_step_ram(meta)
+    step_obs_ram, step_obs_ram_invalid = _extract_step_obs_ram(meta)
+    if step_obs_ram_invalid:
+        step_st = CheckStatus.INVALID.value
+        step_ram = None
+    eff_step_obs_ram: float | None = (
+        None
+        if step_obs_ram_invalid
+        else (
+            float(max(step_ram, step_obs_ram))
+            if (step_ram is not None and step_st == "measured" and step_obs_ram is not None)
+            else (
+                step_ram
+                if (step_ram is not None and step_st == "measured")
+                else step_obs_ram
+            )
+        )
+    )
     prep_ram, prep_st, prep_raw_st = _extract_ram_val(
         shared_prep_peak_ram_mb,
         shared_prep_ram_status,
@@ -2182,6 +2839,7 @@ def compute_experiment_ram_breakdown(
             (prep_st == CheckStatus.INVALID.value)
             or (io_st == CheckStatus.INVALID.value)
             or (step_st == CheckStatus.INVALID.value)
+            or step_obs_ram_invalid
             or (check_dep_status and dep_status == CheckStatus.INVALID.value)
         )
         has_unmeasured = (
@@ -2192,7 +2850,11 @@ def compute_experiment_ram_breakdown(
         )
         observed_peaks: list[float] = []
         if step_ram is not None and step_st == "measured":
-            observed_peaks.append(step_ram)
+            observed_peaks.append(
+                float(max(step_ram, step_obs_ram)) if step_obs_ram is not None else step_ram
+            )
+        elif not step_obs_ram_invalid and step_obs_ram is not None:
+            observed_peaks.append(step_obs_ram)
         if prep_ram is not None and prep_st == "measured":
             observed_peaks.append(prep_ram)
         if io_ram is not None and io_st == "measured":
@@ -2210,12 +2872,19 @@ def compute_experiment_ram_breakdown(
                 has_unmeasured = True
                 continue
             a_ram, a_st = _extract_step_ram(am)
-            if a_st == CheckStatus.INVALID.value:
+            a_obs_ram, a_obs_ram_invalid = _extract_step_obs_ram(am)
+            if a_obs_ram_invalid or a_st == CheckStatus.INVALID.value:
                 has_invalid = True
+                if not a_obs_ram_invalid and a_obs_ram is not None:
+                    observed_peaks.append(a_obs_ram)
             elif a_ram is None or a_st != "measured":
                 has_unmeasured = True
+                if a_obs_ram is not None:
+                    observed_peaks.append(a_obs_ram)
             else:
-                observed_peaks.append(a_ram)
+                observed_peaks.append(
+                    float(max(a_ram, a_obs_ram)) if a_obs_ram is not None else a_ram
+                )
 
         observed_max = float(max(observed_peaks)) if observed_peaks else None
         if has_invalid:
@@ -2237,6 +2906,7 @@ def compute_experiment_ram_breakdown(
     )
     return {
         "step_peak_ram_mb": step_ram,
+        "observed_step_peak_ram_mb": eff_step_obs_ram,
         "shared_prep_peak_ram_mb": prep_ram,
         "required_oof_io_peak_ram_mb": io_ram,
         "cv_reproduction_peak_ram_mb": cv_peak,
@@ -2390,80 +3060,18 @@ def _build_experiment_record_from_meta(
 
 
 def _csv_row_matches_record(csv_path: Path, record: ExperimentRecord) -> bool:
-    """Kiểm tra `csv_path` có đúng 1 dòng cho `record.exp_id` khớp trường chuỗi và số thực."""
-    try:
-        if not csv_path.is_file() or csv_path.stat().st_size == 0:
-            return False
-        df = pd.read_csv(csv_path)
-    except (OSError, ValueError, pd.errors.EmptyDataError, pd.errors.ParserError):
+    """Kiểm tra `csv_path` hợp lệ chuẩn 12 cột và có đúng 1 dòng khớp `record`."""
+    parsed = _read_experiments_csv_strict(csv_path)
+    if (
+        parsed["status"] != "ok"
+        or parsed["has_corrupt_rows"]
+        or parsed["has_duplicate_ids"]
+    ):
         return False
-    if "exp_id" not in df.columns:
-        return False
-    matches = df.loc[df["exp_id"].astype(str) == str(record.exp_id)]
+    matches = [r for r in parsed["records"] if r.exp_id == record.exp_id]
     if len(matches) != 1:
         return False
-    row = matches.iloc[0]
-
-    def _str_eq(col: str, expected: str) -> bool:
-        if col not in df.columns:
-            return False
-        raw = row[col]
-        actual = "" if pd.isna(raw) else str(raw)
-        return actual == expected
-
-    if not (
-        _str_eq("hypothesis", record.hypothesis)
-        and _str_eq("model_name", record.model_name)
-        and _str_eq("decision", record.decision)
-        and _str_eq("notes", record.notes)
-    ):
-        return False
-
-    if record.reference_exp_id is None:
-        if "reference_exp_id" in df.columns:
-            raw_ref = row["reference_exp_id"]
-            if not pd.isna(raw_ref) and str(raw_ref).strip() != "":
-                return False
-    else:
-        if not _str_eq("reference_exp_id", record.reference_exp_id):
-            return False
-
-    for col, exp_val in (
-        ("val_wrmsse_mean", record.val_wrmsse_mean),
-        ("val_wrmsse_std", record.val_wrmsse_std),
-    ):
-        if col not in df.columns:
-            return False
-        raw_num = row[col]
-        if pd.isna(raw_num):
-            return False
-        try:
-            fval = float(raw_num)
-        except (TypeError, ValueError):
-            return False
-        if not np.isfinite(fval) or abs(fval - float(exp_val)) > 1e-6:
-            return False
-
-    for col, opt_val in (
-        ("train_time_sec", record.train_time_sec),
-        ("peak_ram_mb", record.peak_ram_mb),
-        ("reference_wrmsse", record.reference_wrmsse),
-        ("delta_wrmsse", record.delta_wrmsse),
-    ):
-        if opt_val is None:
-            if col in df.columns and not pd.isna(row[col]) and str(row[col]).strip() != "":
-                return False
-        else:
-            if col not in df.columns or pd.isna(row[col]):
-                return False
-            try:
-                fval = float(row[col])
-            except (TypeError, ValueError):
-                return False
-            if not np.isfinite(fval) or abs(fval - float(opt_val)) > 1e-6:
-                return False
-
-    return True
+    return _experiment_records_equal(matches[0], record)
 
 
 def _resolve_stage3_config(
@@ -3157,25 +3765,9 @@ def run_e00_seasonal_naive(
 
     _atomic_write_json(meta_path, _prepare_portable_meta_payload(result, paths.root))
 
-    if log_to_csv:
-        notes = (
-            f"Tier-1 Non-ML Proxy (s={seasonality}); ref s={fallback_seasonality} "
-            f"WRMSSE={fb_mean:.6f}+/-{fb_std:.6f}; folds={[round(v, 4) for v in fold_wrmsse]}"
-        )
-        record = ExperimentRecord(
-            exp_id="E00",
-            hypothesis=(
-                f"San toi thieu Tier-1: lap chu ky {seasonality} ngay gan nhat "
-                "(SeasonalNaiveBaseline tren 5 folds co dinh)"
-            ),
-            model_name=f"seasonal_naive_{seasonality}",
-            val_wrmsse_mean=val_mean,
-            val_wrmsse_std=val_std,
-            train_time_sec=train_time_sec,
-            peak_ram_mb=e00_peak_ram,
-            decision="baseline",
-            notes=notes,
-        )
+    if log_to_csv and not _DEFER_CSV_SYNC_TO_SUITE.get():
+        notes = _format_e00_notes(result)
+        record = _build_e00_experiment_record(result, notes_override=notes)
         log_experiment(
             record,
             paths.reports_dir / "experiments.csv",
@@ -3554,7 +4146,7 @@ def run_e01_lightgbm_baseline(
 
     _atomic_write_json(meta_path, _prepare_portable_meta_payload(result, paths.root))
 
-    if log_to_csv:
+    if log_to_csv and not _DEFER_CSV_SYNC_TO_SUITE.get():
         record = ExperimentRecord(
             exp_id="E01",
             hypothesis=(
@@ -3968,46 +4560,77 @@ def run_training(
     )
     shared_prep_ram_status = prep_ram_tracker.ram_status
 
-    e00_result = run_e00_seasonal_naive(
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        evaluator=evaluator,
-        fold_splits=fold_splits,
-        cfg=cfg,
-        paths=resolved_paths,
-        log_to_csv=True,
-        shared_prep_time_sec=shared_prep_time_sec,
-        shared_prep_peak_ram_mb=shared_prep_peak_ram_mb,
-        shared_prep_ram_status=shared_prep_ram_status,
-    )
+    tok = _DEFER_CSV_SYNC_TO_SUITE.set(True)
+    try:
+        e00_result = run_e00_seasonal_naive(
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            evaluator=evaluator,
+            fold_splits=fold_splits,
+            cfg=cfg,
+            paths=resolved_paths,
+            log_to_csv=True,
+            shared_prep_time_sec=shared_prep_time_sec,
+            shared_prep_peak_ram_mb=shared_prep_peak_ram_mb,
+            shared_prep_ram_status=shared_prep_ram_status,
+        )
 
-    e01_result = run_e01_lightgbm_baseline(
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        feature_builder=feature_builder,
-        evaluator=evaluator,
-        fold_splits=fold_splits,
-        cfg=cfg,
-        paths=resolved_paths,
-        e00_val_wrmsse_mean=float(e00_result["val_wrmsse_mean"]),
-        log_to_csv=True,
-        shared_prep_time_sec=shared_prep_time_sec,
-        shared_prep_peak_ram_mb=shared_prep_peak_ram_mb,
-        shared_prep_ram_status=shared_prep_ram_status,
-    )
+        e01_result = run_e01_lightgbm_baseline(
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            feature_builder=feature_builder,
+            evaluator=evaluator,
+            fold_splits=fold_splits,
+            cfg=cfg,
+            paths=resolved_paths,
+            e00_val_wrmsse_mean=float(e00_result["val_wrmsse_mean"]),
+            log_to_csv=True,
+            shared_prep_time_sec=shared_prep_time_sec,
+            shared_prep_peak_ram_mb=shared_prep_peak_ram_mb,
+            shared_prep_ram_status=shared_prep_ram_status,
+        )
 
-    sanity_report = run_stage3_sanity_checks(
-        sales_val_df=sales_val_df,
-        sales_mat=sales_mat,
-        price_mat=price_mat,
-        feature_builder=feature_builder,
-        evaluator=evaluator,
-        fold_splits=fold_splits,
-        e00_result=e00_result,
-        e01_result=e01_result,
-        cfg=cfg,
-        paths=resolved_paths,
-    )
+        sanity_report = run_stage3_sanity_checks(
+            sales_val_df=sales_val_df,
+            sales_mat=sales_mat,
+            price_mat=price_mat,
+            feature_builder=feature_builder,
+            evaluator=evaluator,
+            fold_splits=fold_splits,
+            e00_result=e00_result,
+            e01_result=e01_result,
+            cfg=cfg,
+            paths=resolved_paths,
+        )
+
+        stage3_records: list[ExperimentRecord] = []
+        for s3_eid, s3_res in (("E00", e00_result), ("E01", e01_result)):
+            if s3_res.get("log_to_csv") is False:
+                continue
+            s3_meta_p = s3_res.get("meta_path")
+            s3_inside = False
+            if s3_meta_p:
+                try:
+                    Path(s3_meta_p).resolve().relative_to(
+                        resolved_paths.models_dir.resolve()
+                    )
+                    s3_inside = True
+                except ValueError:
+                    s3_inside = False
+            if s3_inside:
+                stage3_records.append(
+                    _build_e00_experiment_record(s3_res)
+                    if s3_eid == "E00"
+                    else _build_experiment_record_from_meta("E01", s3_res)
+                )
+        if stage3_records:
+            _reconcile_experiments_csv(
+                resolved_paths.reports_dir / "experiments.csv",
+                stage3_records,
+                full_suite=False,
+            )
+    finally:
+        _DEFER_CSV_SYNC_TO_SUITE.reset(tok)
 
     thresholds = dict(cfg.get("satisficing_thresholds", {}))
 
@@ -5603,7 +6226,7 @@ def _save_experiment_artifacts(
 
     _atomic_write_json(meta_path, _prepare_portable_meta_payload(result, paths.root))
 
-    if log_to_csv:
+    if log_to_csv and not _DEFER_CSV_SYNC_TO_SUITE.get():
         raw_ref_id = extra_meta.get("reference_exp_id")
         raw_ref_w = extra_meta.get("reference_wrmsse")
         raw_delta_w = extra_meta.get("delta_wrmsse")
@@ -5617,7 +6240,11 @@ def _save_experiment_artifacts(
             peak_ram_mb=(None if peak_ram_mb is None else float(peak_ram_mb)),
             decision=decision,
             notes=notes,
-            reference_exp_id=str(raw_ref_id) if raw_ref_id is not None else None,
+            reference_exp_id=(
+                str(raw_ref_id).strip()
+                if raw_ref_id is not None and str(raw_ref_id).strip()
+                else None
+            ),
             reference_wrmsse=(
                 float(raw_ref_w) if is_valid_finite_nonneg_number(raw_ref_w) else None
             ),
@@ -5945,6 +6572,8 @@ def run_lgbm_experiment(
     ckpt_dir = _fold_checkpoint_dir(paths, exp_id, model_name)
     resumed_any = False
     missing_resume_runtime = False
+    loaded_prior_fold_obs_times: list[float] = []
+    ckpt_load_wall_sec = 0.0
     fold_ctx_fps, fold_val_lbl_fps = _compute_runner_fold_fingerprints(
         store=store,
         fold_splits=fold_splits,
@@ -5970,6 +6599,7 @@ def run_lgbm_experiment(
             va_idx = split["val_idx"]
             n_va = len(va_idx)
 
+            t_ck = time.perf_counter()
             loaded = _load_fold_checkpoint(
                 ckpt_dir,
                 fold_id,
@@ -5996,15 +6626,38 @@ def run_lgbm_experiment(
                 fold_wrmsse.append(float(ev_ck["wrmsse"]))
                 fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
                 fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_rt_hint = (
+                    str(ck_meta.get("runtime_status", "")).strip().lower()
+                    if ck_meta.get("runtime_status") is not None
+                    else ""
+                )
                 ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
-                if ck_dt is None:
+                ck_obs_dt = _parse_valid_nonneg_float(ck_meta.get("observed_fold_dt"))
+                if ck_rt_hint in _UNMEASURED_RESOURCE_HINTS or ck_dt is None:
                     missing_resume_runtime = True
+                    obs_dt_val = ck_obs_dt if ck_obs_dt is not None else ck_dt
+                    if obs_dt_val is not None:
+                        loaded_prior_fold_obs_times.append(obs_dt_val)
                     dt_str = "N/A"
                 else:
                     fold_times.append(ck_dt)
+                    loaded_prior_fold_obs_times.append(ck_dt)
                     dt_str = f"{ck_dt:.1f}s"
                 fold_train_rows.append(int(ck_meta["n_train_rows"]))
-                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                ck_ram_hint = (
+                    str(ck_meta.get("ram_status", "")).strip().lower()
+                    if ck_meta.get("ram_status") is not None
+                    else ""
+                )
+                ck_ram = _parse_valid_pos_float(ck_meta.get("peak_ram_mb"))
+                ck_obs_ram = _parse_valid_pos_float(ck_meta.get("observed_peak_ram_mb"))
+                if ck_ram_hint in _UNMEASURED_RESOURCE_HINTS or ck_ram is None:
+                    obs_ram_prior = ck_obs_ram if ck_obs_ram is not None else ck_ram
+                    if obs_ram_prior is not None:
+                        ram_tracker.merge_resumed_fold_ram(obs_ram_prior)
+                    ram_tracker.mark_partial_resumed()
+                else:
+                    ram_tracker.merge_resumed_fold_ram(ck_ram)
                 if save_models and ck_meta.get("model_file"):
                     model_files.append(str(ck_meta["model_file"]))
                 print(
@@ -6012,6 +6665,7 @@ def run_lgbm_experiment(
                     f"best_iter={fold_best_iters[-1]}, dt={dt_str}",
                     flush=True,
                 )
+                ckpt_load_wall_sec += time.perf_counter() - t_ck
                 continue
 
             # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
@@ -6162,16 +6816,25 @@ def run_lgbm_experiment(
     finally:
         ram_tracker.stop()
 
+    p2_exec_sec = max(0.0, (time.perf_counter() - t_start) - ckpt_load_wall_sec)
     if resumed_any:
         if missing_resume_runtime:
             train_time_sec: float | None = None
             runtime_status = "partial_resumed"
+            observed_step_runtime_sec: float | None = float(
+                sum(loaded_prior_fold_obs_times) + p2_exec_sec
+            )
+            fold_times_out: list[float] | None = None
         else:
             train_time_sec = float(sum(fold_times))
             runtime_status = "measured"
+            observed_step_runtime_sec = train_time_sec
+            fold_times_out = fold_times
     else:
-        train_time_sec = float(time.perf_counter() - t_start)
+        train_time_sec = p2_exec_sec
         runtime_status = "measured"
+        observed_step_runtime_sec = train_time_sec
+        fold_times_out = fold_times
     peak_ram_mb: float | None = (
         float(ram_tracker.peak_mb)
         if (
@@ -6179,6 +6842,12 @@ def run_lgbm_experiment(
             and ram_tracker.peak_mb is not None
             and ram_tracker.peak_mb > 0.0
         )
+        else None
+    )
+    obs_ram_final = ram_tracker.observed_peak_mb
+    observed_step_peak_ram_mb: float | None = (
+        float(obs_ram_final)
+        if (obs_ram_final is not None and math.isfinite(obs_ram_final) and obs_ram_final > 0.0)
         else None
     )
     val_mean = float(np.mean(fold_wrmsse))
@@ -6198,6 +6867,31 @@ def run_lgbm_experiment(
     if extra_note:
         note_parts.append(extra_note)
 
+    lgbm_extra_meta: dict[str, Any] = {
+        "feature_spec": asdict(spec),
+        "feature_names": spec_fnames,
+        "lgb_params": params,
+        "n_estimators_budget": int(n_estimators),
+        "early_stopping_rounds": int(early_stopping_rounds),
+        "fold_best_iterations": fold_best_iters,
+        "fold_times_sec": fold_times_out,
+        "fold_train_rows": fold_train_rows,
+        "reference_wrmsse": float(reference_wrmsse),
+        "reference_exp_id": reference_exp_id,
+        "delta_wrmsse": float(delta),
+        "early_stopping_source": "inner_val",
+        "model_files": model_files,
+        "runtime_status": runtime_status,
+        "observed_step_runtime_sec": observed_step_runtime_sec,
+        "ram_status": ram_tracker.ram_status,
+        "ram_unit": ram_tracker.ram_unit,
+        "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
+        "reproducibility": get_reproducibility_metadata(seed),
+    }
+    if observed_step_peak_ram_mb is not None:
+        lgbm_extra_meta["observed_step_peak_ram_mb"] = observed_step_peak_ram_mb
+
     res = _save_experiment_artifacts(
         exp_id=exp_id,
         model_name=model_name,
@@ -6209,27 +6903,7 @@ def run_lgbm_experiment(
         peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes="; ".join(note_parts),
-        extra_meta={
-            "feature_spec": asdict(spec),
-            "feature_names": spec_fnames,
-            "lgb_params": params,
-            "n_estimators_budget": int(n_estimators),
-            "early_stopping_rounds": int(early_stopping_rounds),
-            "fold_best_iterations": fold_best_iters,
-            "fold_times_sec": fold_times,
-            "fold_train_rows": fold_train_rows,
-            "reference_wrmsse": float(reference_wrmsse),
-            "reference_exp_id": reference_exp_id,
-            "delta_wrmsse": float(delta),
-            "early_stopping_source": "inner_val",
-            "model_files": model_files,
-            "runtime_status": runtime_status,
-            "ram_status": ram_tracker.ram_status,
-            "ram_unit": ram_tracker.ram_unit,
-            "ram_measurement_scope": ram_tracker.ram_measurement_scope,
-            "resource_metrics_origin": "measured_in_run",
-            "reproducibility": get_reproducibility_metadata(seed),
-        },
+        extra_meta=lgbm_extra_meta,
         paths=paths,
         thresholds=thresholds,
         log_to_csv=log_to_csv,
@@ -6314,6 +6988,8 @@ def run_catboost_experiment(
     ckpt_dir = _fold_checkpoint_dir(paths, exp_id, "catboost")
     resumed_any = False
     missing_resume_runtime = False
+    loaded_prior_fold_obs_times: list[float] = []
+    ckpt_load_wall_sec = 0.0
     fold_ctx_fps, fold_val_lbl_fps = _compute_runner_fold_fingerprints(
         store=store,
         fold_splits=fold_splits,
@@ -6344,6 +7020,7 @@ def run_catboost_experiment(
             va_idx = split["val_idx"]
             n_va = len(va_idx)
 
+            t_ck = time.perf_counter()
             loaded = _load_fold_checkpoint(
                 ckpt_dir,
                 fold_id,
@@ -6370,15 +7047,38 @@ def run_catboost_experiment(
                 fold_wrmsse.append(float(ev_ck["wrmsse"]))
                 fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
                 fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_rt_hint = (
+                    str(ck_meta.get("runtime_status", "")).strip().lower()
+                    if ck_meta.get("runtime_status") is not None
+                    else ""
+                )
                 ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
-                if ck_dt is None:
+                ck_obs_dt = _parse_valid_nonneg_float(ck_meta.get("observed_fold_dt"))
+                if ck_rt_hint in _UNMEASURED_RESOURCE_HINTS or ck_dt is None:
                     missing_resume_runtime = True
+                    obs_dt_val = ck_obs_dt if ck_obs_dt is not None else ck_dt
+                    if obs_dt_val is not None:
+                        loaded_prior_fold_obs_times.append(obs_dt_val)
                     dt_str = "N/A"
                 else:
                     fold_times.append(ck_dt)
+                    loaded_prior_fold_obs_times.append(ck_dt)
                     dt_str = f"{ck_dt:.1f}s"
                 used_task_type = str(ck_meta.get("task_type", used_task_type))
-                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                ck_ram_hint = (
+                    str(ck_meta.get("ram_status", "")).strip().lower()
+                    if ck_meta.get("ram_status") is not None
+                    else ""
+                )
+                ck_ram = _parse_valid_pos_float(ck_meta.get("peak_ram_mb"))
+                ck_obs_ram = _parse_valid_pos_float(ck_meta.get("observed_peak_ram_mb"))
+                if ck_ram_hint in _UNMEASURED_RESOURCE_HINTS or ck_ram is None:
+                    obs_ram_prior = ck_obs_ram if ck_obs_ram is not None else ck_ram
+                    if obs_ram_prior is not None:
+                        ram_tracker.merge_resumed_fold_ram(obs_ram_prior)
+                    ram_tracker.mark_partial_resumed()
+                else:
+                    ram_tracker.merge_resumed_fold_ram(ck_ram)
                 if save_models and ck_meta.get("model_file"):
                     model_files.append(str(ck_meta["model_file"]))
                 print(
@@ -6387,6 +7087,7 @@ def run_catboost_experiment(
                     f"dt={dt_str}",
                     flush=True,
                 )
+                ckpt_load_wall_sec += time.perf_counter() - t_ck
                 continue
 
             def _fit_cb_es(
@@ -6560,16 +7261,25 @@ def run_catboost_experiment(
     finally:
         ram_tracker.stop()
 
+    p2_exec_sec = max(0.0, (time.perf_counter() - t_start) - ckpt_load_wall_sec)
     if resumed_any:
         if missing_resume_runtime:
             train_time_sec: float | None = None
             runtime_status = "partial_resumed"
+            observed_step_runtime_sec: float | None = float(
+                sum(loaded_prior_fold_obs_times) + p2_exec_sec
+            )
+            fold_times_out: list[float] | None = None
         else:
             train_time_sec = float(sum(fold_times))
             runtime_status = "measured"
+            observed_step_runtime_sec = train_time_sec
+            fold_times_out = fold_times
     else:
-        train_time_sec = float(time.perf_counter() - t_start)
+        train_time_sec = p2_exec_sec
         runtime_status = "measured"
+        observed_step_runtime_sec = train_time_sec
+        fold_times_out = fold_times
     peak_ram_mb: float | None = (
         float(ram_tracker.peak_mb)
         if (
@@ -6577,6 +7287,12 @@ def run_catboost_experiment(
             and ram_tracker.peak_mb is not None
             and ram_tracker.peak_mb > 0.0
         )
+        else None
+    )
+    obs_ram_final = ram_tracker.observed_peak_mb
+    observed_step_peak_ram_mb: float | None = (
+        float(obs_ram_final)
+        if (obs_ram_final is not None and math.isfinite(obs_ram_final) and obs_ram_final > 0.0)
         else None
     )
     val_mean = float(np.mean(fold_wrmsse))
@@ -6590,6 +7306,36 @@ def run_catboost_experiment(
         f"delta_vs_ref={delta:+.4f}, OOF retained for E10 diversity, "
         f"folds={[round(v, 4) for v in fold_wrmsse]})"
     )
+    cb_extra_meta: dict[str, Any] = {
+        "feature_spec": asdict(spec),
+        "feature_names": spec_fnames,
+        "catboost_params": {
+            "loss_function": loss_fn,
+            "iterations": iterations,
+            "learning_rate": learning_rate,
+            "depth": depth,
+            "l2_leaf_reg": l2_leaf_reg,
+            "border_count": border_count,
+            "task_type": used_task_type,
+        },
+        "fold_best_iterations": fold_best_iters,
+        "fold_times_sec": fold_times_out,
+        "reference_wrmsse": float(reference_wrmsse),
+        "reference_exp_id": reference_exp_id,
+        "delta_wrmsse": float(delta),
+        "early_stopping_source": "inner_val",
+        "model_files": model_files,
+        "runtime_status": runtime_status,
+        "observed_step_runtime_sec": observed_step_runtime_sec,
+        "ram_status": ram_tracker.ram_status,
+        "ram_unit": ram_tracker.ram_unit,
+        "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
+        "reproducibility": get_reproducibility_metadata(seed),
+    }
+    if observed_step_peak_ram_mb is not None:
+        cb_extra_meta["observed_step_peak_ram_mb"] = observed_step_peak_ram_mb
+
     res = _save_experiment_artifacts(
         exp_id=exp_id,
         model_name="catboost",
@@ -6601,32 +7347,7 @@ def run_catboost_experiment(
         peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
-        extra_meta={
-            "feature_spec": asdict(spec),
-            "feature_names": spec_fnames,
-            "catboost_params": {
-                "loss_function": loss_fn,
-                "iterations": iterations,
-                "learning_rate": learning_rate,
-                "depth": depth,
-                "l2_leaf_reg": l2_leaf_reg,
-                "border_count": border_count,
-                "task_type": used_task_type,
-            },
-            "fold_best_iterations": fold_best_iters,
-            "fold_times_sec": fold_times,
-            "reference_wrmsse": float(reference_wrmsse),
-            "reference_exp_id": reference_exp_id,
-            "delta_wrmsse": float(delta),
-            "early_stopping_source": "inner_val",
-            "model_files": model_files,
-            "runtime_status": runtime_status,
-            "ram_status": ram_tracker.ram_status,
-            "ram_unit": ram_tracker.ram_unit,
-            "ram_measurement_scope": ram_tracker.ram_measurement_scope,
-            "resource_metrics_origin": "measured_in_run",
-            "reproducibility": get_reproducibility_metadata(seed),
-        },
+        extra_meta=cb_extra_meta,
         paths=paths,
         thresholds=thresholds,
         log_to_csv=log_to_csv,
@@ -7180,6 +7901,8 @@ def run_xgboost_experiment(
     ckpt_dir = _fold_checkpoint_dir(paths, exp_id, model_name)
     resumed_any = False
     missing_resume_runtime = False
+    loaded_prior_fold_obs_times: list[float] = []
+    ckpt_load_wall_sec = 0.0
     fold_ctx_fps, fold_val_lbl_fps = _compute_runner_fold_fingerprints(
         store=store,
         fold_splits=fold_splits,
@@ -7205,6 +7928,7 @@ def run_xgboost_experiment(
             va_idx = split["val_idx"]
             n_va = len(va_idx)
 
+            t_ck = time.perf_counter()
             loaded = _load_fold_checkpoint(
                 ckpt_dir,
                 fold_id,
@@ -7231,15 +7955,38 @@ def run_xgboost_experiment(
                 fold_wrmsse.append(float(ev_ck["wrmsse"]))
                 fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
                 fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_rt_hint = (
+                    str(ck_meta.get("runtime_status", "")).strip().lower()
+                    if ck_meta.get("runtime_status") is not None
+                    else ""
+                )
                 ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
-                if ck_dt is None:
+                ck_obs_dt = _parse_valid_nonneg_float(ck_meta.get("observed_fold_dt"))
+                if ck_rt_hint in _UNMEASURED_RESOURCE_HINTS or ck_dt is None:
                     missing_resume_runtime = True
+                    obs_dt_val = ck_obs_dt if ck_obs_dt is not None else ck_dt
+                    if obs_dt_val is not None:
+                        loaded_prior_fold_obs_times.append(obs_dt_val)
                     dt_str = "N/A"
                 else:
                     fold_times.append(ck_dt)
+                    loaded_prior_fold_obs_times.append(ck_dt)
                     dt_str = f"{ck_dt:.1f}s"
                 params["device"] = str(ck_meta.get("device", params["device"]))
-                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                ck_ram_hint = (
+                    str(ck_meta.get("ram_status", "")).strip().lower()
+                    if ck_meta.get("ram_status") is not None
+                    else ""
+                )
+                ck_ram = _parse_valid_pos_float(ck_meta.get("peak_ram_mb"))
+                ck_obs_ram = _parse_valid_pos_float(ck_meta.get("observed_peak_ram_mb"))
+                if ck_ram_hint in _UNMEASURED_RESOURCE_HINTS or ck_ram is None:
+                    obs_ram_prior = ck_obs_ram if ck_obs_ram is not None else ck_ram
+                    if obs_ram_prior is not None:
+                        ram_tracker.merge_resumed_fold_ram(obs_ram_prior)
+                    ram_tracker.mark_partial_resumed()
+                else:
+                    ram_tracker.merge_resumed_fold_ram(ck_ram)
                 if save_models and ck_meta.get("model_file"):
                     model_files.append(str(ck_meta["model_file"]))
                 print(
@@ -7248,6 +7995,7 @@ def run_xgboost_experiment(
                     f"dt={dt_str}",
                     flush=True,
                 )
+                ckpt_load_wall_sec += time.perf_counter() - t_ck
                 continue
 
             # Bước 1: Chọn `best_iter` bằng early stopping CHỈ trên `(inner_train, inner_val)`.
@@ -7404,15 +8152,9 @@ def run_xgboost_experiment(
                     require_non_negative=True,
                 )
                 if not ok_b:
-                    cold_start_diag = {
-                        "cold_start_status": CheckStatus.INVALID.value,
-                        "cold_start_ok": False,
-                        "max_cold_recent_ratio": None,
-                        "max_unseen_in_train_ratio": None,
-                        "max_allowed_ratio": float(cs_max_ratio),
-                        "recent_weeks": int(cs_recent_weeks),
-                        "reason": "invalid_baseline_oof",
-                    }
+                    cold_start_diag = _invalid_baseline_cold_start_diag(
+                        cs_recent_weeks, cs_max_ratio
+                    )
                 else:
                     ref_oof_xgb = baseline_oof
             elif (
@@ -7450,16 +8192,25 @@ def run_xgboost_experiment(
     finally:
         ram_tracker.stop()
 
+    p2_exec_sec = max(0.0, (time.perf_counter() - t_start) - ckpt_load_wall_sec)
     if resumed_any:
         if missing_resume_runtime:
             train_time_sec: float | None = None
             runtime_status = "partial_resumed"
+            observed_step_runtime_sec: float | None = float(
+                sum(loaded_prior_fold_obs_times) + p2_exec_sec
+            )
+            fold_times_out: list[float] | None = None
         else:
             train_time_sec = float(sum(fold_times))
             runtime_status = "measured"
+            observed_step_runtime_sec = train_time_sec
+            fold_times_out = fold_times
     else:
-        train_time_sec = float(time.perf_counter() - t_start)
+        train_time_sec = p2_exec_sec
         runtime_status = "measured"
+        observed_step_runtime_sec = train_time_sec
+        fold_times_out = fold_times
     peak_ram_mb: float | None = (
         float(ram_tracker.peak_mb)
         if (
@@ -7467,6 +8218,12 @@ def run_xgboost_experiment(
             and ram_tracker.peak_mb is not None
             and ram_tracker.peak_mb > 0.0
         )
+        else None
+    )
+    obs_ram_final = ram_tracker.observed_peak_mb
+    observed_step_peak_ram_mb: float | None = (
+        float(obs_ram_final)
+        if (obs_ram_final is not None and math.isfinite(obs_ram_final) and obs_ram_final > 0.0)
         else None
     )
     val_mean = float(np.mean(fold_wrmsse))
@@ -7508,19 +8265,22 @@ def run_xgboost_experiment(
         "xgboost_params": params,
         "n_estimators_budget": n_estimators,
         "fold_best_iterations": fold_best_iters,
-        "fold_times_sec": fold_times,
+        "fold_times_sec": fold_times_out,
         "reference_wrmsse": float(reference_wrmsse),
         "reference_exp_id": reference_exp_id,
         "delta_wrmsse": float(delta),
         "early_stopping_source": "inner_val",
         "model_files": model_files,
         "runtime_status": runtime_status,
+        "observed_step_runtime_sec": observed_step_runtime_sec,
         "ram_status": ram_tracker.ram_status,
         "ram_unit": ram_tracker.ram_unit,
         "ram_measurement_scope": ram_tracker.ram_measurement_scope,
         "resource_metrics_origin": "measured_in_run",
         "reproducibility": get_reproducibility_metadata(seed),
     }
+    if observed_step_peak_ram_mb is not None:
+        extra_meta["observed_step_peak_ram_mb"] = observed_step_peak_ram_mb
     if dir_diagnostics is not None:
         extra_meta["dir_diagnostics"] = dict(dir_diagnostics)
     if cold_start_diag is not None:
@@ -7586,7 +8346,7 @@ def run_xgboost_experiment(
             Path(res["meta_path"]),
             _prepare_portable_meta_payload(res, paths.root),
         )
-        if log_to_csv:
+        if log_to_csv and not _DEFER_CSV_SYNC_TO_SUITE.get():
             record = _build_experiment_record_from_meta(exp_id, res)
             log_experiment(
                 record,
@@ -7715,7 +8475,10 @@ def run_optuna_lgbm_experiment(
     model_files: list[str] = []
     total_search_time_sec = 0.0
     resumed_any = False
+    resumed_optuna_any = False
     missing_resume_runtime = False
+    loaded_prior_fold_obs_times: list[float] = []
+    ckpt_load_wall_sec = 0.0
 
     try:
         for f_pos, split in enumerate(fold_splits):
@@ -7726,6 +8489,7 @@ def run_optuna_lgbm_experiment(
             n_va = len(va_idx)
             fold_ctx_fp = fold_ctx_fps[f_pos]
 
+            t_ck = time.perf_counter()
             loaded = (
                 None
                 if force_fresh_study
@@ -7756,18 +8520,45 @@ def run_optuna_lgbm_experiment(
                 fold_wrmsse.append(float(ev_ck["wrmsse"]))
                 fold_level_wrmsse[fold_id] = ev_ck["level_wrmsse"]
                 fold_best_iters.append(int(ck_meta["best_iter"]))
+                ck_partial_sql = bool(ck_meta.get("partial_sql_resumed", False))
+                ck_rt_hint = (
+                    str(ck_meta.get("runtime_status", "")).strip().lower()
+                    if ck_meta.get("runtime_status") is not None
+                    else ""
+                )
                 ck_dt = _parse_valid_nonneg_float(ck_meta.get("fold_dt"))
-                if ck_dt is None:
+                ck_obs_dt = _parse_valid_nonneg_float(ck_meta.get("observed_fold_dt"))
+                if ck_partial_sql or ck_rt_hint in _UNMEASURED_RESOURCE_HINTS or ck_dt is None:
                     missing_resume_runtime = True
+                    if ck_partial_sql:
+                        resumed_optuna_any = True
+                    obs_dt_val = ck_obs_dt if ck_obs_dt is not None else ck_dt
+                    if obs_dt_val is not None:
+                        loaded_prior_fold_obs_times.append(obs_dt_val)
                 else:
                     fold_times.append(ck_dt)
+                    loaded_prior_fold_obs_times.append(ck_dt)
                 fold_train_rows.append(int(ck_meta["n_train_rows"]))
                 fold_best_params.append(dict(ck_meta["best_params"]))
                 fold_studies_summary.append(dict(ck_meta.get("study_summary", {"fold": fold_id})))
                 total_search_time_sec += float(ck_meta.get("search_time_sec", 0.0))
-                ram_tracker.merge_resumed_fold_ram(ck_meta.get("peak_ram_mb"))
+                ck_ram_hint = (
+                    str(ck_meta.get("ram_status", "")).strip().lower()
+                    if ck_meta.get("ram_status") is not None
+                    else ""
+                )
+                ck_ram = _parse_valid_pos_float(ck_meta.get("peak_ram_mb"))
+                ck_obs_ram = _parse_valid_pos_float(ck_meta.get("observed_peak_ram_mb"))
+                if ck_partial_sql or ck_ram_hint in _UNMEASURED_RESOURCE_HINTS or ck_ram is None:
+                    obs_ram_prior = ck_obs_ram if ck_obs_ram is not None else ck_ram
+                    if obs_ram_prior is not None:
+                        ram_tracker.merge_resumed_fold_ram(obs_ram_prior)
+                    ram_tracker.mark_partial_resumed()
+                else:
+                    ram_tracker.merge_resumed_fold_ram(ck_ram)
                 if save_models and ck_meta.get("model_file"):
                     model_files.append(str(ck_meta["model_file"]))
+                ckpt_load_wall_sec += time.perf_counter() - t_ck
                 continue
 
         # Bước 1: Tách `(inner_train, inner_val)` hoàn toàn nằm trong `tr_idx` của riêng fold này.
@@ -7918,6 +8709,18 @@ def run_optuna_lgbm_experiment(
                 except BaseException:
                     _dispose_optuna_study_storage(study, storage=storage)
                     raise
+            reused_done_count = (
+                0
+                if need_recreate
+                else sum(1 for t in trials_snapshot if t.state in done_states)
+            )
+            fold_partial_sql_resumed = bool(
+                (not need_recreate) and len(trials_snapshot) > 0 and reused_done_count > 0
+            )
+            if fold_partial_sql_resumed:
+                resumed_optuna_any = True
+                ram_tracker.mark_partial_resumed()
+
             def _objective(
                 trial: optuna.Trial,
                 _x_tr: np.ndarray = X_in_tr,
@@ -8229,8 +9032,26 @@ def run_optuna_lgbm_experiment(
                 model_files.append(mf_str)
 
             fold_dt = float(time.perf_counter() - t_fold)
-            fold_times.append(fold_dt)
             obs_ram = ram_tracker.observed_peak_mb
+            if fold_partial_sql_resumed:
+                ck_payload_extra: dict[str, Any] = {
+                    "partial_sql_resumed": True,
+                    "fold_dt": None,
+                    "observed_fold_dt": fold_dt,
+                    "runtime_status": "partial_resumed",
+                    "peak_ram_mb": None,
+                    "observed_peak_ram_mb": (float(obs_ram) if obs_ram is not None else None),
+                    "ram_status": "partial_resumed",
+                }
+            else:
+                fold_times.append(fold_dt)
+                ck_payload_extra = {
+                    "partial_sql_resumed": False,
+                    "fold_dt": fold_dt,
+                    "runtime_status": "measured",
+                    "peak_ram_mb": (float(obs_ram) if obs_ram is not None else None),
+                    "ram_status": ("measured" if obs_ram is not None else "unavailable"),
+                }
             _save_fold_checkpoint(
                 ckpt_dir,
                 fold_id,
@@ -8238,14 +9059,12 @@ def run_optuna_lgbm_experiment(
                     "wrmsse": float(ev["wrmsse"]),
                     "level_wrmsse": {int(k): float(v) for k, v in ev["level_wrmsse"].items()},
                     "best_iter": best_iter_f,
-                    "fold_dt": fold_dt,
                     "n_train_rows": int(fold_train_rows[-1]),
-                    "peak_ram_mb": (float(obs_ram) if obs_ram is not None else None),
-                    "ram_status": ("measured" if obs_ram is not None else "unavailable"),
                     "model_file": mf_str,
                     "best_params": best_trial_params_f,
                     "study_summary": study_summary_f,
                     "search_time_sec": fold_search_sec,
+                    **ck_payload_extra,
                 },
                 pred_2d,
                 filter_structural_zeros=bool(spec.filter_structural_zeros),
@@ -8315,16 +9134,27 @@ def run_optuna_lgbm_experiment(
     finally:
         ram_tracker.stop()
 
-    if resumed_any:
-        if missing_resume_runtime:
-            train_time_sec: float | None = None
-            runtime_status = "partial_resumed"
-        else:
-            train_time_sec = float(sum(fold_times))
-            runtime_status = "measured"
-    else:
-        train_time_sec = float(time.perf_counter() - t_start)
+    p2_exec_sec = max(0.0, (time.perf_counter() - t_start) - ckpt_load_wall_sec)
+    is_partial_runtime = bool(
+        resumed_optuna_any or (resumed_any and missing_resume_runtime)
+    )
+    if is_partial_runtime:
+        train_time_sec: float | None = None
+        runtime_status = "partial_resumed"
+        observed_step_runtime_sec: float | None = float(
+            sum(loaded_prior_fold_obs_times) + p2_exec_sec
+        )
+        fold_times_out: list[float] | None = None
+    elif resumed_any:
+        train_time_sec = float(sum(fold_times))
         runtime_status = "measured"
+        observed_step_runtime_sec = train_time_sec
+        fold_times_out = fold_times
+    else:
+        train_time_sec = p2_exec_sec
+        runtime_status = "measured"
+        observed_step_runtime_sec = train_time_sec
+        fold_times_out = fold_times
     peak_ram_mb: float | None = (
         float(ram_tracker.peak_mb)
         if (
@@ -8332,6 +9162,12 @@ def run_optuna_lgbm_experiment(
             and ram_tracker.peak_mb is not None
             and ram_tracker.peak_mb > 0.0
         )
+        else None
+    )
+    obs_ram_final = ram_tracker.observed_peak_mb
+    observed_step_peak_ram_mb: float | None = (
+        float(obs_ram_final)
+        if (obs_ram_final is not None and math.isfinite(obs_ram_final) and obs_ram_final > 0.0)
         else None
     )
     val_mean = float(np.mean(fold_wrmsse))
@@ -8344,6 +9180,35 @@ def run_optuna_lgbm_experiment(
         f"n_feats={len(spec_fnames)}, delta_vs_ref={delta:+.4f}, "
         f"folds={[round(v, 4) for v in fold_wrmsse]})"
     )
+    optuna_extra_meta: dict[str, Any] = {
+        "feature_spec": asdict(spec),
+        "feature_names": spec_fnames,
+        "tuning_protocol": "nested_per_fold_inner_val",
+        "early_stopping_source": "inner_val",
+        "n_estimators_budget": int(final_n_est),
+        "early_stopping_rounds": int(final_es),
+        "fold_best_iterations": fold_best_iters,
+        "fold_best_params": fold_best_params,
+        "fold_times_sec": fold_times_out,
+        "fold_train_rows": fold_train_rows,
+        "reference_wrmsse": float(reference_wrmsse),
+        "reference_exp_id": reference_exp_id,
+        "delta_wrmsse": float(delta),
+        "model_files": model_files,
+        "optuna_study_path": str(study_path),
+        "optuna_search_time_sec": total_search_time_sec,
+        "optuna_best_params": deployment_best_params,
+        "runtime_status": runtime_status,
+        "observed_step_runtime_sec": observed_step_runtime_sec,
+        "ram_status": ram_tracker.ram_status,
+        "ram_unit": ram_tracker.ram_unit,
+        "ram_measurement_scope": ram_tracker.ram_measurement_scope,
+        "resource_metrics_origin": "measured_in_run",
+        "reproducibility": get_reproducibility_metadata(seed),
+    }
+    if observed_step_peak_ram_mb is not None:
+        optuna_extra_meta["observed_step_peak_ram_mb"] = observed_step_peak_ram_mb
+
     res = _save_experiment_artifacts(
         exp_id=exp_id,
         model_name="lightgbm_tuned",
@@ -8355,31 +9220,7 @@ def run_optuna_lgbm_experiment(
         peak_ram_mb=peak_ram_mb,
         decision=decision,
         notes=notes,
-        extra_meta={
-            "feature_spec": asdict(spec),
-            "feature_names": spec_fnames,
-            "tuning_protocol": "nested_per_fold_inner_val",
-            "early_stopping_source": "inner_val",
-            "n_estimators_budget": int(final_n_est),
-            "early_stopping_rounds": int(final_es),
-            "fold_best_iterations": fold_best_iters,
-            "fold_best_params": fold_best_params,
-            "fold_times_sec": fold_times,
-            "fold_train_rows": fold_train_rows,
-            "reference_wrmsse": float(reference_wrmsse),
-            "reference_exp_id": reference_exp_id,
-            "delta_wrmsse": float(delta),
-            "model_files": model_files,
-            "optuna_study_path": str(study_path),
-            "optuna_search_time_sec": total_search_time_sec,
-            "optuna_best_params": deployment_best_params,
-            "runtime_status": runtime_status,
-            "ram_status": ram_tracker.ram_status,
-            "ram_unit": ram_tracker.ram_unit,
-            "ram_measurement_scope": ram_tracker.ram_measurement_scope,
-            "resource_metrics_origin": "measured_in_run",
-            "reproducibility": get_reproducibility_metadata(seed),
-        },
+        extra_meta=optuna_extra_meta,
         paths=paths,
         thresholds=thresholds,
         log_to_csv=log_to_csv,
@@ -8543,8 +9384,23 @@ def _format_cold_start_note_tag(
     elif cs_diag.get("cold_start_ok"):
         status_label = f"PASS<={max_allowed:.2f}x"
     else:
-        status_label = f"FAIL>{max_allowed:.2f}x" if suffix else f"FAIL<={max_allowed:.2f}x"
+        status_label = f"FAIL>{max_allowed:.2f}x"
     return f"{prefix}cold_start_max_ratio={max_rec_s}/{max_uns_s} ({status_label}){suffix}"
+
+
+def _invalid_baseline_cold_start_diag(
+    cs_recent_weeks: int, cs_max_ratio: float
+) -> dict[str, Any]:
+    """Tạo từ điển chẩn đoán cold-start `INVALID` thống nhất khi `baseline_oof` không hợp lệ."""
+    return {
+        "cold_start_status": CheckStatus.INVALID.value,
+        "cold_start_ok": False,
+        "max_cold_recent_ratio": None,
+        "max_unseen_in_train_ratio": None,
+        "max_allowed_ratio": float(cs_max_ratio),
+        "recent_weeks": int(cs_recent_weeks),
+        "reason": "invalid_baseline_oof",
+    }
 
 
 def _resolve_cold_start_config(
@@ -8741,6 +9597,8 @@ def evaluate_cold_start_bound(
         sub_mask: np.ndarray,
     ) -> tuple[float | None, int, str]:
         n_sub = int(sub_mask.sum())
+        if y_true.shape != p_mod.shape or y_true.shape != p_ref.shape:
+            return None, n_sub, CheckStatus.INVALID.value
         if n_sub == 0:
             return None, 0, CheckStatus.NO_SAMPLES.value
         err_m = y_true[sub_mask] - p_mod[sub_mask]
@@ -9149,6 +10007,10 @@ def run_e10_oof_blend_and_reconciliation(
                 )
                 if ok_b:
                     ref_oof = baseline_oof
+                else:
+                    cold_start_diag = _invalid_baseline_cold_start_diag(
+                        cs_recent_weeks, cs_max_ratio
+                    )
             else:
                 e00_art = (
                     verified_e00
@@ -10241,6 +11103,10 @@ def run_e12_l9_reconciliation(
                 )
                 if ok_b:
                     ref_oof_e12 = baseline_oof
+                else:
+                    cold_start_diag = _invalid_baseline_cold_start_diag(
+                        cs_recent_weeks, cs_max_ratio
+                    )
             else:
                 e00_art_e12 = (
                     verified_e00
@@ -11099,6 +11965,10 @@ def run_e13_mlp_l9_reconciliation(
                 )
                 if ok_b:
                     ref_oof_e13 = baseline_oof
+                else:
+                    cold_start_diag = _invalid_baseline_cold_start_diag(
+                        cs_recent_weeks, cs_max_ratio
+                    )
             else:
                 e00_art_e13 = (
                     verified_e00
@@ -12597,8 +13467,18 @@ def _compute_model_eligibility(
         if data.get("runtime_status") is not None
         else ""
     )
+    has_obs_step_rt_data = (
+        "observed_step_runtime_sec" in data
+        and data.get("observed_step_runtime_sec") is not None
+    )
+    obs_step_rt_data = (
+        _parse_valid_nonneg_float(data.get("observed_step_runtime_sec"))
+        if has_obs_step_rt_data
+        else None
+    )
+    obs_step_rt_data_invalid = has_obs_step_rt_data and obs_step_rt_data is None
     step_rt_sat_status = str(sat_statuses.get("runtime", CheckStatus.NOT_MEASURED.value))
-    if step_rt_sat_status == CheckStatus.INVALID.value:
+    if step_rt_sat_status == CheckStatus.INVALID.value or obs_step_rt_data_invalid:
         runtime_status = CheckStatus.INVALID.value
     elif max_time_val is None:
         runtime_status = (
@@ -12611,6 +13491,7 @@ def _compute_model_eligibility(
                 rb_numeric_invalid = True
             for fld in (
                 "measured_step_wall_clock_sec",
+                "observed_step_wall_clock_sec",
                 "shared_prep_time_sec",
                 "required_oof_io_runtime_sec",
                 "cv_reproduction_runtime_sec",
@@ -12648,6 +13529,7 @@ def _compute_model_eligibility(
                 else None
             )
             rb_step = _parse_valid_nonneg_float(rb.get("measured_step_wall_clock_sec"))
+            rb_obs_step = _parse_valid_nonneg_float(rb.get("observed_step_wall_clock_sec"))
             rb_prep_raw = _parse_valid_nonneg_float(rb.get("shared_prep_time_sec"))
             rb_prep = rb_prep_raw
             rb_io = _parse_valid_nonneg_float(rb.get("required_oof_io_runtime_sec"))
@@ -12722,18 +13604,36 @@ def _compute_model_eligibility(
 
             obs_rt_candidates = [
                 v
-                for v in (rb_obs, rb_cv, step_rt_data, rb_step, rb_prep_raw, eff_io_rt)
+                for v in (
+                    rb_obs,
+                    rb_cv,
+                    step_rt_data,
+                    rb_step,
+                    obs_step_rt_data,
+                    rb_obs_step,
+                    rb_prep_raw,
+                    eff_io_rt,
+                )
                 if v is not None
             ]
             if (stale_or_incomplete or missing_step_rt or rb_dep_invalid) and (
                 step_rt_data is not None
                 or rb_step is not None
+                or obs_step_rt_data is not None
+                or rb_obs_step is not None
                 or rb_prep_raw is not None
                 or eff_io_rt is not None
             ):
-                eff_step = step_rt_data if step_rt_data is not None else (rb_step or 0.0)
+                eff_obs_step = max(
+                    [
+                        v
+                        for v in (step_rt_data, rb_step, obs_step_rt_data, rb_obs_step)
+                        if v is not None
+                    ],
+                    default=0.0,
+                )
                 obs_rt_candidates.append(
-                    eff_step + (rb_prep_raw or 0.0) + (eff_io_rt or 0.0)
+                    eff_obs_step + (rb_prep_raw or 0.0) + (eff_io_rt or 0.0)
                 )
             obs_max_rt = max(obs_rt_candidates) if obs_rt_candidates else None
 
@@ -12755,8 +13655,9 @@ def _compute_model_eligibility(
                     and (exp_id == "E00" or rb_prep is not None)
                     and step_rt_data is not None
                     and rt_hint not in _UNMEASURED_RESOURCE_HINTS
+                    and rb_st not in _UNMEASURED_RESOURCE_HINTS
                 ):
-                    recomputed_rt = step_rt_data + (rb_prep or 0.0) + (rb_io or 0.0)
+                    recomputed_rt = step_rt_data + (rb_prep or 0.0) + (eff_io_rt or 0.0)
                     runtime_status = (
                         CheckStatus.PASS.value
                         if recomputed_rt <= max_time_val
@@ -12778,15 +13679,42 @@ def _compute_model_eligibility(
                     else CheckStatus.FAIL.value
                 )
         else:
-            if dep_invalid:
-                runtime_status = (
-                    CheckStatus.FAIL.value
-                    if step_rt_sat_status == CheckStatus.FAIL.value
-                    else CheckStatus.INVALID.value
+            obs_no_rb_cands = [
+                v
+                for v in (
+                    _parse_valid_nonneg_float(data.get("train_time_sec"))
+                    if (
+                        data.get("train_time_sec") is not None
+                        and rt_hint not in _UNMEASURED_RESOURCE_HINTS
+                        and rt_hint != "invalid"
+                    )
+                    else None,
+                    obs_step_rt_data,
                 )
+                if v is not None
+            ]
+            obs_max_rt_no_rb = max(obs_no_rb_cands) if obs_no_rb_cands else None
+            if dep_invalid:
+                if (
+                    step_rt_sat_status == CheckStatus.FAIL.value
+                    or (obs_max_rt_no_rb is not None and obs_max_rt_no_rb > max_time_val)
+                ):
+                    runtime_status = CheckStatus.FAIL.value
+                else:
+                    runtime_status = CheckStatus.INVALID.value
             elif exp_id == "E00":
-                runtime_status = step_rt_sat_status
-            elif step_rt_sat_status == CheckStatus.FAIL.value:
+                if (
+                    step_rt_sat_status != CheckStatus.FAIL.value
+                    and obs_max_rt_no_rb is not None
+                    and obs_max_rt_no_rb > max_time_val
+                ):
+                    runtime_status = CheckStatus.FAIL.value
+                else:
+                    runtime_status = step_rt_sat_status
+            elif (
+                step_rt_sat_status == CheckStatus.FAIL.value
+                or (obs_max_rt_no_rb is not None and obs_max_rt_no_rb > max_time_val)
+            ):
                 runtime_status = CheckStatus.FAIL.value
             else:
                 runtime_status = CheckStatus.NOT_MEASURED.value
@@ -12797,8 +13725,18 @@ def _compute_model_eligibility(
         if data.get("ram_status") is not None
         else ""
     )
+    has_obs_step_ram_data = (
+        "observed_step_peak_ram_mb" in data
+        and data.get("observed_step_peak_ram_mb") is not None
+    )
+    obs_step_ram_data = (
+        _parse_valid_pos_float(data.get("observed_step_peak_ram_mb"))
+        if has_obs_step_ram_data
+        else None
+    )
+    obs_step_ram_data_invalid = has_obs_step_ram_data and obs_step_ram_data is None
     step_ram_sat_status = str(sat_statuses.get("ram", CheckStatus.NOT_MEASURED.value))
-    if step_ram_sat_status == CheckStatus.INVALID.value:
+    if step_ram_sat_status == CheckStatus.INVALID.value or obs_step_ram_data_invalid:
         ram_status = CheckStatus.INVALID.value
     elif max_ram_val is None:
         ram_status = (
@@ -12811,6 +13749,7 @@ def _compute_model_eligibility(
                 ram_b_numeric_invalid = True
             for fld in (
                 "step_peak_ram_mb",
+                "observed_step_peak_ram_mb",
                 "shared_prep_peak_ram_mb",
                 "required_oof_io_peak_ram_mb",
                 "cv_reproduction_peak_ram_mb",
@@ -12864,6 +13803,9 @@ def _compute_model_eligibility(
                 else None
             )
             rb_ram_step = _parse_valid_pos_float(ram_b.get("step_peak_ram_mb"))
+            rb_obs_step_ram = _parse_valid_pos_float(
+                ram_b.get("observed_step_peak_ram_mb")
+            )
             rb_ram_prep_raw = _parse_valid_pos_float(ram_b.get("shared_prep_peak_ram_mb"))
             rb_ram_prep = rb_ram_prep_raw
             stale_ram = False
@@ -12980,6 +13922,8 @@ def _compute_model_eligibility(
                     rb_ram_cv,
                     step_ram_data,
                     rb_ram_step,
+                    obs_step_ram_data,
+                    rb_obs_step_ram,
                     rb_ram_prep_raw,
                     eff_ram_io,
                 )
@@ -13004,11 +13948,12 @@ def _compute_model_eligibility(
                     and (exp_id == "E00" or rb_ram_prep is not None)
                     and step_ram_data is not None
                     and rm_hint not in _UNMEASURED_RESOURCE_HINTS
+                    and ram_b_st not in _UNMEASURED_RESOURCE_HINTS
                 ):
                     recomputed_ram = max(
                         [
                             v
-                            for v in (step_ram_data, rb_ram_prep, rb_ram_io)
+                            for v in (step_ram_data, rb_ram_prep, eff_ram_io)
                             if v is not None
                         ]
                     )
@@ -13033,15 +13978,42 @@ def _compute_model_eligibility(
                     else CheckStatus.FAIL.value
                 )
         else:
-            if dep_invalid:
-                ram_status = (
-                    CheckStatus.FAIL.value
-                    if step_ram_sat_status == CheckStatus.FAIL.value
-                    else CheckStatus.INVALID.value
+            obs_ram_no_rb_cands = [
+                v
+                for v in (
+                    _parse_valid_pos_float(data.get("peak_ram_mb"))
+                    if (
+                        data.get("peak_ram_mb") is not None
+                        and rm_hint not in _UNMEASURED_RESOURCE_HINTS
+                        and rm_hint != "invalid"
+                    )
+                    else None,
+                    obs_step_ram_data,
                 )
+                if v is not None
+            ]
+            obs_max_ram_no_rb = max(obs_ram_no_rb_cands) if obs_ram_no_rb_cands else None
+            if dep_invalid:
+                if (
+                    step_ram_sat_status == CheckStatus.FAIL.value
+                    or (obs_max_ram_no_rb is not None and obs_max_ram_no_rb > max_ram_val)
+                ):
+                    ram_status = CheckStatus.FAIL.value
+                else:
+                    ram_status = CheckStatus.INVALID.value
             elif exp_id == "E00":
-                ram_status = step_ram_sat_status
-            elif step_ram_sat_status == CheckStatus.FAIL.value:
+                if (
+                    step_ram_sat_status != CheckStatus.FAIL.value
+                    and obs_max_ram_no_rb is not None
+                    and obs_max_ram_no_rb > max_ram_val
+                ):
+                    ram_status = CheckStatus.FAIL.value
+                else:
+                    ram_status = step_ram_sat_status
+            elif (
+                step_ram_sat_status == CheckStatus.FAIL.value
+                or (obs_max_ram_no_rb is not None and obs_max_ram_no_rb > max_ram_val)
+            ):
                 ram_status = CheckStatus.FAIL.value
             else:
                 ram_status = CheckStatus.NOT_MEASURED.value
@@ -13315,7 +14287,8 @@ def _assess_experiment_eligibility(
     ) -> bool:
         if not isinstance(cs_cand, Mapping):
             return False
-        if cs_cand.get("recent_weeks") != cs_recent_weeks:
+        rw_cand = cs_cand.get("recent_weeks_threshold", cs_cand.get("recent_weeks"))
+        if isinstance(rw_cand, (bool, np.bool_)) or rw_cand != cs_recent_weeks:
             return False
         raw_mr = cs_cand.get("max_allowed_ratio")
         if raw_mr is None or isinstance(raw_mr, (bool, np.bool_)):
@@ -13325,23 +14298,95 @@ def _assess_experiment_eligibility(
                 return False
         except (TypeError, ValueError):
             return False
+        if cs_cand.get("cold_start_protocol_version") != COLD_START_PROTOCOL_VERSION:
+            return False
         if cs_cand.get("candidate_exp_id") != str(exp_id):
             return False
+        eff_cs_ctx = cold_start_eval_ctx_sha256
         if (
-            cold_start_eval_ctx_sha256 is not None
-            and cs_cand.get("cold_start_eval_context_sha256") != cold_start_eval_ctx_sha256
+            eff_cs_ctx is None
+            and sales_mat is not None
+            and price_mat is not None
+            and day_wm_yr_wk is not None
+            and fold_splits is not None
+        ):
+            e00_meta_ref = (
+                e00_art_ref.get("meta") if isinstance(e00_art_ref, Mapping) else None
+            )
+            eff_sku_sha = (
+                evaluator.sku_order_sha256 if evaluator is not None else None
+            ) or (
+                e00_meta_ref.get("sku_order_sha256")
+                if isinstance(e00_meta_ref, Mapping)
+                else None
+            )
+            eff_hier_sha = (
+                evaluator.hierarchy_sha256 if evaluator is not None else None
+            ) or (
+                e00_meta_ref.get("hierarchy_sha256")
+                if isinstance(e00_meta_ref, Mapping)
+                else None
+            )
+            eff_cs_ctx = _compute_cold_start_eval_context_sha256(
+                sales_mat=sales_mat,
+                price_mat=price_mat,
+                day_wm_yr_wk=day_wm_yr_wk,
+                fold_splits=fold_splits,
+                sku_order_sha256=eff_sku_sha,
+                hierarchy_sha256=eff_hier_sha,
+                e00_eval_context_sha256=(
+                    e00_art_ref.get("eval_context_sha256")
+                    if isinstance(e00_art_ref, Mapping)
+                    else None
+                ),
+                seasonality=(
+                    e00_art_ref.get("seasonality")
+                    if isinstance(e00_art_ref, Mapping)
+                    else None
+                ),
+                recent_weeks=cs_recent_weeks,
+                max_ratio=cs_max_ratio,
+            )
+        if (
+            eff_cs_ctx is not None
+            and cs_cand.get("cold_start_eval_context_sha256") != eff_cs_ctx
         ):
             return False
         cand_sha_meta = data.get("oof_sha256")
         if (
-            _is_valid_sha256_hex(cand_sha_meta)
-            and cs_cand.get("candidate_oof_sha256") != cand_sha_meta
+            not _is_valid_sha256_hex(cand_sha_meta)
+            or cs_cand.get("candidate_oof_sha256") != cand_sha_meta
+        ):
+            return False
+        data_eval_ctx_sha = data.get("eval_context_sha256")
+        if (
+            data_eval_ctx_sha is not None
+            and cs_cand.get("eval_context_sha256") != data_eval_ctx_sha
         ):
             return False
         if isinstance(e00_art_ref, Mapping):
             if cs_cand.get("e00_oof_sha256") != e00_art_ref.get("oof_sha256"):
                 return False
             if cs_cand.get("e00_meta_sha256") != e00_art_ref.get("meta_sha256"):
+                return False
+            if cs_cand.get("e00_fit_context_sha256") != e00_art_ref.get(
+                "fit_context_sha256"
+            ):
+                return False
+            if cs_cand.get("seasonality") != e00_art_ref.get("seasonality"):
+                return False
+        if baseline_oof is not None:
+            if not isinstance(e00_art_ref, Mapping):
+                return False
+            e00_ref_arr = e00_art_ref.get("oof_arr")
+            if not isinstance(e00_ref_arr, np.ndarray):
+                return False
+            if baseline_oof is not e00_ref_arr and not (
+                isinstance(baseline_oof, np.ndarray)
+                and baseline_oof.dtype == e00_ref_arr.dtype
+                and baseline_oof.shape == e00_ref_arr.shape
+                and np.array_equal(baseline_oof, e00_ref_arr)
+            ):
                 return False
         stored_dsha = cs_cand.get("diagnostics_sha256")
         if not _is_valid_sha256_hex(stored_dsha):
@@ -14644,30 +15689,29 @@ def _resolve_verified_e00_artifact(
                 e00_data["fallback_val_wrmsse_std"] = fb_std
                 e00_data["fallback_fold_wrmsse"] = fb_folds
 
-        if update_e00_artifacts and paths is not None:
-            e00_inside_models = False
+        e00_inside_models = False
+        e00_rec: ExperimentRecord | None = None
+        if paths is not None:
             try:
                 e00_meta_path.resolve().relative_to(paths.models_dir.resolve())
                 e00_inside_models = True
             except ValueError:
                 e00_inside_models = False
+            fb_s = e00_data.get("fallback_seasonality", 28)
+            e00_notes = (
+                f"Tier-1 Non-ML Proxy (s={seasonality}); ref s={fb_s}{fb_rescored_tag}; "
+                f"folds={[round(v, 4) for v in e00_folds]}"
+            )
+            e00_rec = _build_e00_experiment_record(e00_data, notes_override=e00_notes)
 
+        if update_e00_artifacts and paths is not None:
             if e00_needs_update and e00_inside_models:
                 _atomic_write_json(
                     e00_meta_path, _prepare_portable_meta_payload(e00_data, paths.root)
                 )
                 meta_sha256 = compute_file_sha256(e00_meta_path)
 
-            if e00_inside_models:
-                fb_s = e00_data.get("fallback_seasonality", 28)
-                e00_notes = (
-                    f"Tier-1 Non-ML Proxy (s={seasonality}); ref s={fb_s}{fb_rescored_tag}; "
-                    f"folds={[round(v, 4) for v in e00_folds]}"
-                )
-                e00_payload_for_rec = dict(e00_data)
-                e00_payload_for_rec["notes"] = e00_notes
-                e00_payload_for_rec["decision"] = "baseline"
-                e00_rec = _build_experiment_record_from_meta("E00", e00_payload_for_rec)
+            if e00_inside_models and e00_rec is not None and not _DEFER_CSV_SYNC_TO_SUITE.get():
                 csv_path = paths.reports_dir / "experiments.csv"
                 should_sync_csv = require_csv_sync or (
                     e00_data.get("log_to_csv") is not False
@@ -14689,6 +15733,18 @@ def _resolve_verified_e00_artifact(
         "fold_wrmsse": e00_folds,
         "eval_context_sha256": eff_eval_sha,
     }
+    e00_inside_ret = False
+    if paths is not None:
+        try:
+            e00_meta_path.resolve().relative_to(paths.models_dir.resolve())
+            e00_inside_ret = True
+        except ValueError:
+            e00_inside_ret = False
+    e00_rec_ret = (
+        _build_e00_experiment_record(e00_data)
+        if e00_inside_ret and e00_data.get("log_to_csv") is not False
+        else None
+    )
     return {
         "status": "ok",
         "reason": "ok",
@@ -14700,6 +15756,8 @@ def _resolve_verified_e00_artifact(
         "seasonality": int(seasonality),
         "fit_context_sha256": e00_data.get("fit_context_sha256"),
         "eval_context_sha256": eff_eval_sha,
+        "inside_models_dir": e00_inside_ret,
+        "record": e00_rec_ret,
     }
 
 
@@ -15097,7 +16155,7 @@ def _resolve_baseline_e01_meta(
                     _atomic_write_json(
                         meta_path, _prepare_portable_meta_payload(data, paths.root)
                     )
-                if e01_inside_models:
+                if e01_inside_models and not _DEFER_CSV_SYNC_TO_SUITE.get():
                     e01_rec = _build_experiment_record_from_meta("E01", data)
                     csv_path = paths.reports_dir / "experiments.csv"
                     should_sync_csv = require_csv_sync or (
@@ -15370,6 +16428,25 @@ def run_stage4_suite(
     `discard` sẽ không được mang sang thí nghiệm tiếp theo; OOF của mọi ứng viên đa họ mô hình
     (`E06..E09`) đều được lưu trong `models/` để phục vụ `E10`.
     """
+    tok = _DEFER_CSV_SYNC_TO_SUITE.set(True)
+    try:
+        return _run_stage4_suite_impl(
+            config=config,
+            paths=paths,
+            experiments=experiments,
+            force=force,
+        )
+    finally:
+        _DEFER_CSV_SYNC_TO_SUITE.reset(tok)
+
+
+def _run_stage4_suite_impl(
+    config: dict[str, Any] | None = None,
+    paths: M5Paths | None = None,
+    experiments: Sequence[str] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Thân thực thi `run_stage4_suite` chạy dưới ngữ cảnh trì hoãn đối chiếu CSV."""
     resolved_paths = paths if paths is not None else M5Paths.from_root()
     cfg = _normalize_stage4_config(_resolve_stage4_config(config, resolved_paths))
     resolved_paths = _apply_config_paths(resolved_paths, cfg, explicit_override=config)
@@ -15749,7 +16826,7 @@ def run_stage4_suite(
                 _prepare_portable_meta_payload(cached, resolved_paths.root),
             )
 
-        if log_to_csv and meta_inside_models:
+        if log_to_csv and meta_inside_models and not _DEFER_CSV_SYNC_TO_SUITE.get():
             record = _build_experiment_record_from_meta(exp_id, cached)
             csv_path = resolved_paths.reports_dir / "experiments.csv"
             if not _csv_row_matches_record(csv_path, record):
@@ -16680,19 +17757,35 @@ def run_stage4_suite(
                         models_dir=resolved_paths.models_dir,
                     )
                     e11_dir_res["notes"] = _rebuild_rescored_notes("E11-DIR", e11_dir_res)
+                    e11_dir_rec = _build_experiment_record_from_meta("E11-DIR", e11_dir_res)
                     e11_dir_meta_p = e11_dir_res.get("meta_path")
+                    e11_dir_inside_models = False
                     if e11_dir_meta_p:
+                        try:
+                            Path(e11_dir_meta_p).resolve().relative_to(
+                                resolved_paths.models_dir.resolve()
+                            )
+                            e11_dir_inside_models = True
+                        except ValueError:
+                            e11_dir_inside_models = False
+                    if e11_dir_meta_p and e11_dir_inside_models:
                         _atomic_write_json(
                             Path(e11_dir_meta_p),
                             _prepare_portable_meta_payload(e11_dir_res, resolved_paths.root),
                         )
-                    e11_dir_rec = _build_experiment_record_from_meta("E11-DIR", e11_dir_res)
-                    log_experiment(
-                        e11_dir_rec,
-                        resolved_paths.reports_dir / "experiments.csv",
-                        use_mlflow=False,
-                        replace_existing=True,
-                    )
+                    if (
+                        e11_dir_inside_models
+                        and e11_dir_res.get("log_to_csv") is not False
+                        and not _DEFER_CSV_SYNC_TO_SUITE.get()
+                    ):
+                        e11_dir_csv = resolved_paths.reports_dir / "experiments.csv"
+                        if not _csv_row_matches_record(e11_dir_csv, e11_dir_rec):
+                            log_experiment(
+                                e11_dir_rec,
+                                e11_dir_csv,
+                                use_mlflow=False,
+                                replace_existing=True,
+                            )
             results["E11-DIR"] = e11_dir_res
             _update_best_single("E11-DIR", e11_dir_res["val_wrmsse_mean"], e11_dir_res)
 
@@ -16976,16 +18069,34 @@ def run_stage4_suite(
             exp_res["resource_metrics_origin"] = "measured_in_run"
         else:
             existing_rb = exp_res.get("runtime_breakdown")
-            orig_prep_time = (
+            raw_orig_prep = (
                 existing_rb.get("shared_prep_time_sec")
                 if isinstance(existing_rb, Mapping)
                 else None
             )
-            orig_prep_warm = (
-                bool(existing_rb.get("shared_prep_warm", False))
-                if isinstance(existing_rb, Mapping) and orig_prep_time is not None
-                else False
+            parsed_orig_prep = _parse_valid_nonneg_float(raw_orig_prep)
+            prep_valid_raw = (
+                existing_rb.get("prep_valid") if isinstance(existing_rb, Mapping) else None
             )
+            prep_valid_ok = prep_valid_raw is None or (
+                isinstance(prep_valid_raw, (bool, np.bool_)) and bool(prep_valid_raw)
+            )
+            preserve_obs_rt = False
+            if eid != "E00" and isinstance(existing_rb, Mapping) and not prep_valid_ok:
+                if raw_orig_prep is not None and parsed_orig_prep is None:
+                    orig_prep_time = raw_orig_prep
+                    orig_prep_warm = False
+                else:
+                    orig_prep_time = None
+                    orig_prep_warm = False
+                    preserve_obs_rt = True
+            else:
+                orig_prep_time = raw_orig_prep
+                orig_prep_warm = (
+                    bool(existing_rb.get("shared_prep_warm", False))
+                    if isinstance(existing_rb, Mapping) and orig_prep_time is not None
+                    else False
+                )
             rb = compute_experiment_runtime_breakdown(
                 eid,
                 exp_res,
@@ -16996,6 +18107,20 @@ def run_stage4_suite(
                 resource_metrics_origin="preserved_from_original_fit",
                 expected_n_folds=len(fold_splits),
             )
+            if preserve_obs_rt and isinstance(existing_rb, Mapping):
+                rb_obs = _parse_valid_nonneg_float(rb.get("observed_cv_runtime_sec"))
+                obs_rt_cands = [
+                    v
+                    for v in (
+                        rb_obs,
+                        _parse_valid_nonneg_float(existing_rb.get("observed_cv_runtime_sec")),
+                    )
+                    if v is not None
+                ]
+                if parsed_orig_prep is not None:
+                    obs_rt_cands.append((rb_obs or 0.0) + parsed_orig_prep)
+                if obs_rt_cands:
+                    rb["observed_cv_runtime_sec"] = float(max(obs_rt_cands))
             rb["current_session_shared_prep_time_sec"] = shared_prep_time_sec
 
             existing_ram_b = exp_res.get("ram_breakdown")
@@ -17024,6 +18149,25 @@ def run_stage4_suite(
                 resource_metrics_origin="preserved_from_original_fit",
                 expected_n_folds=len(fold_splits),
             )
+            if (
+                eid != "E00"
+                and isinstance(existing_ram_b, Mapping)
+                and str(orig_prep_ram_st or "").strip().lower()
+                in _UNMEASURED_RESOURCE_HINTS
+            ):
+                ram_obs_cands = [
+                    v
+                    for v in (
+                        _parse_valid_pos_float(ram_b.get("observed_cv_peak_ram_mb")),
+                        _parse_valid_pos_float(
+                            existing_ram_b.get("observed_cv_peak_ram_mb")
+                        ),
+                        _parse_valid_pos_float(orig_prep_ram_mb),
+                    )
+                    if v is not None
+                ]
+                if ram_obs_cands:
+                    ram_b["observed_cv_peak_ram_mb"] = float(max(ram_obs_cands))
             ram_b["current_session_shared_prep_peak_ram_mb"] = shared_prep_peak_ram_mb
             ram_b["current_session_shared_prep_ram_status"] = shared_prep_ram_status
 
@@ -17057,7 +18201,7 @@ def run_stage4_suite(
                     meta_p_resolved,
                     _prepare_portable_meta_payload(exp_res, resolved_paths.root),
                 )
-                if exp_res.get("log_to_csv") is not False:
+                if exp_res.get("log_to_csv") is not False and not _DEFER_CSV_SYNC_TO_SUITE.get():
                     sync_rec = _build_experiment_record_from_meta(eid, exp_res)
                     csv_path = resolved_paths.reports_dir / "experiments.csv"
                     if not _csv_row_matches_record(csv_path, sync_rec):
@@ -17087,6 +18231,48 @@ def run_stage4_suite(
                 if best_eligible_wrmsse is None or wf < best_eligible_wrmsse:
                     best_eligible_wrmsse = wf
                     best_eligible_exp_id = eid
+
+    verified_csv_records: list[ExperimentRecord] = []
+    if verified_e00_session.get("status") == "ok":
+        e00_rec_obj = verified_e00_session.get("record")
+        if isinstance(e00_rec_obj, ExperimentRecord):
+            verified_csv_records.append(e00_rec_obj)
+        elif (
+            verified_e00_session.get("inside_models_dir")
+            and isinstance(verified_e00_session.get("meta"), Mapping)
+            and verified_e00_session["meta"].get("log_to_csv") is not False
+        ):
+            verified_csv_records.append(
+                _build_e00_experiment_record(verified_e00_session["meta"])
+            )
+
+    e01_inside_models = False
+    try:
+        e01_meta_path.resolve().relative_to(resolved_paths.models_dir.resolve())
+        e01_inside_models = True
+    except ValueError:
+        e01_inside_models = False
+    if e01_inside_models and e01_meta.get("log_to_csv") is not False:
+        verified_csv_records.append(_build_experiment_record_from_meta("E01", e01_meta))
+
+    for eid, exp_res in results.items():
+        if not isinstance(exp_res, Mapping) or exp_res.get("log_to_csv") is False:
+            continue
+        meta_p_str = exp_res.get("meta_path")
+        if not meta_p_str:
+            continue
+        try:
+            Path(meta_p_str).resolve().relative_to(resolved_paths.models_dir.resolve())
+        except ValueError:
+            continue
+        verified_csv_records.append(_build_experiment_record_from_meta(eid, exp_res))
+
+    if verified_csv_records:
+        _reconcile_experiments_csv(
+            resolved_paths.reports_dir / "experiments.csv",
+            verified_csv_records,
+            full_suite=(experiments is None),
+        )
 
     return {
         "experiments": results,

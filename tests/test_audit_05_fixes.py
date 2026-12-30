@@ -3676,3 +3676,1081 @@ def test_pt05_l1_03_direct_eligibility_dependency_consistency_and_prep_ram_statu
         assert el_ok["statuses"]["runtime"] == CheckStatus.PASS.value
         assert el_ok["statuses"]["ram"] == CheckStatus.PASS.value
         assert el_ok["model_eligibility"] == "ELIGIBLE"
+
+
+# ---------------------------------------------------------------------------
+# Part 05 Post-Audit Remediation Round 2 Regressions (PT05-L2-01..06)
+# ---------------------------------------------------------------------------
+
+
+def _pt05_l2_build_invalid_oof(
+    kind: str, template_shape: tuple[int, int, int]
+) -> np.ndarray:
+    if kind == "nan":
+        arr = np.ones(template_shape, dtype=np.float32)
+        arr[0, 0, 0] = np.nan
+        return arr
+    if kind == "neg_inf":
+        arr = np.ones(template_shape, dtype=np.float32)
+        arr[1, 0, 0] = -np.inf
+        return arr
+    if kind == "neg_val":
+        arr = np.ones(template_shape, dtype=np.float32)
+        arr[0, 0, 0] = -0.1
+        return arr
+    if kind == "wrong_shape":
+        return np.ones(
+            (template_shape[0], template_shape[1], template_shape[2] + 1),
+            dtype=np.float32,
+        )
+    if kind == "bool_dtype":
+        return np.ones(template_shape, dtype=bool)
+    raise ValueError(f"Unknown invalid OOF kind: {kind}")
+
+
+def test_pt05_l2_01_cache_hit_prep_valid_false_never_heals_and_ram_symmetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PT05-L2-01: prep_valid=False never self-heals on cache hit; RAM exceedance symmetry."""
+    env = _build_full_valid_stage4_cache(tmp_path / "ws_l2_01")
+    _pt05_enable_cold_start_series0(env)
+    w05, w08 = _pt05_make_e08_better_than_e05(env)
+    assert w08 < w05
+    paths = env["paths"]
+    fit_hashes = _pt05_sync_cached_resources(
+        env, prep_rt=42.0, step_rt_by_exp={"E05": 100.0, "E08": 200.0}
+    )
+    e08_p = paths.models_dir / "e08_xgboost_meta.json"
+    tampered_base = json.loads(e08_p.read_text(encoding="utf-8"))
+    tampered_base["runtime_breakdown"]["prep_valid"] = False
+    tampered_base["runtime_breakdown"]["shared_prep_time_sec"] = 15.0
+    tampered_base["runtime_breakdown"]["runtime_status"] = "not_measured"
+    tampered_base["runtime_breakdown"]["cv_reproduction_runtime_sec"] = None
+    tampered_text = json.dumps(tampered_base, indent=2)
+
+    orig_perf = train_mod.time.perf_counter
+    orig_s2 = train_mod.load_stage2_raw_tables
+    clk = {"dt": 0.0}
+    sales_csv_p = paths.raw_data_dir / "sales_train_validation.csv"
+    fold1_val_cols = [f"d_{int(i) + 1}" for i in env["fold_splits"][-1]["val_idx"]]
+
+    with monkeypatch.context() as mp:
+        for fn in (
+            "run_lgbm_experiment",
+            "run_xgboost_experiment",
+            "run_e12_l9_reconciliation",
+        ):
+            mp.setattr(
+                train_mod,
+                fn,
+                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("0 refits required")),
+            )
+        mp.setattr(train_mod.time, "perf_counter", lambda: orig_perf() + clk["dt"])
+
+        # 1. Lifecycle across faster_prep, slower_prep, threshold_only_51200,
+        #    metrics_only_rescore, subsequent_cache_hit -> never heals
+        prev_w05: float | None = None
+        steps = [
+            ("faster_prep", env["cfg"], 0.0, True, False),
+            ("slower_prep", env["cfg"], 120.0, True, False),
+            (
+                "threshold_only_51200",
+                {
+                    **copy.deepcopy(env["cfg"]),
+                    "satisficing_thresholds": {
+                        **env["cfg"]["satisficing_thresholds"],
+                        "max_ram_mb": 51200.0,
+                    },
+                },
+                0.0,
+                True,
+                False,
+            ),
+            ("metrics_only_rescore", env["cfg"], 0.0, True, True),
+            ("subsequent_cache_hit", env["cfg"], 0.0, False, False),
+        ]
+        for step_name, step_cfg, extra_dt, reset_tampered, mutate_labels in steps:
+            if reset_tampered:
+                e08_p.write_text(tampered_text, encoding="utf-8")
+            if mutate_labels:
+                sdf = pd.read_csv(sales_csv_p)
+                sdf.loc[sdf.index[1:], fold1_val_cols] = (
+                    sdf.loc[sdf.index[1:], fold1_val_cols].astype(float) + 2.0
+                )
+                sdf.to_csv(sales_csv_p, index=False)
+            mp.setattr(
+                train_mod,
+                "load_stage2_raw_tables",
+                lambda *a, _d=extra_dt, **kw: (
+                    clk.__setitem__("dt", clk["dt"] + _d),
+                    orig_s2(*a, **kw),
+                )[1],
+            )
+            out_s = run_stage4_suite(
+                config=step_cfg, paths=paths, experiments=["E05", "E08"]
+            )
+            el08 = out_s["eligibility_summary"]["E08"]
+            disk08 = json.loads(e08_p.read_text(encoding="utf-8"))
+            assert out_s["experiments"]["E08"]["fit_context_sha256"] == fit_hashes["E08"], step_name
+            assert el08["statuses"]["runtime"] == CheckStatus.NOT_MEASURED.value, step_name
+            assert el08["model_eligibility"] == "PROVISIONAL_UNMEASURED", step_name
+            assert out_s["best_eligible_exp_id"] == "E05", step_name
+            assert disk08["runtime_breakdown"]["prep_valid"] is False, step_name
+            assert disk08["runtime_breakdown"]["shared_prep_time_sec"] is None, step_name
+            assert disk08["model_eligibility"] == "PROVISIONAL_UNMEASURED", step_name
+            if mutate_labels and prev_w05 is not None:
+                assert float(out_s["experiments"]["E05"]["val_wrmsse_mean"]) != prev_w05
+            prev_w05 = float(out_s["experiments"]["E05"]["val_wrmsse_mean"])
+
+        # 2. (prep_valid=False, shared_prep_time_sec=2800.0 > 2700.0) -> FAIL / INELIGIBLE
+        m_ex = json.loads(tampered_text)
+        m_ex["runtime_breakdown"]["shared_prep_time_sec"] = 2800.0
+        e08_p.write_text(json.dumps(m_ex, indent=2), encoding="utf-8")
+        out_ex = run_stage4_suite(
+            config=env["cfg"], paths=paths, experiments=["E05", "E08"]
+        )
+        assert out_ex["eligibility_summary"]["E08"]["statuses"]["runtime"] == CheckStatus.FAIL.value
+        assert out_ex["eligibility_summary"]["E08"]["model_eligibility"] == "INELIGIBLE"
+        assert out_ex["best_eligible_exp_id"] == "E05"
+
+        # 3. (prep_valid=False, shared_prep_time_sec=-5.0) -> INVALID / INELIGIBLE
+        m_inv = json.loads(tampered_text)
+        m_inv["runtime_breakdown"]["shared_prep_time_sec"] = -5.0
+        e08_p.write_text(json.dumps(m_inv, indent=2), encoding="utf-8")
+        out_inv = run_stage4_suite(
+            config=env["cfg"], paths=paths, experiments=["E05", "E08"]
+        )
+        assert (
+            out_inv["eligibility_summary"]["E08"]["statuses"]["runtime"]
+            == CheckStatus.INVALID.value
+        )
+        assert out_inv["eligibility_summary"]["E08"]["model_eligibility"] == "INELIGIBLE"
+        assert out_inv["best_eligible_exp_id"] == "E05"
+
+        # 4. Positive controls: (prep_valid=True, 0.0) and omitted prep_valid -> PASS / ELIGIBLE
+        m_zero = json.loads(tampered_text)
+        m_zero["runtime_breakdown"] = _pt05_valid_rt_rb(
+            200.0, 0.0, origin="preserved_from_original_fit"
+        )
+        m_zero["runtime_breakdown"]["prep_valid"] = True
+        e08_p.write_text(json.dumps(m_zero, indent=2), encoding="utf-8")
+        mp.setattr(
+            train_mod,
+            "load_stage2_raw_tables",
+            lambda *a, **kw: (clk.__setitem__("dt", clk["dt"] + 90.0), orig_s2(*a, **kw))[1],
+        )
+        out_zero = run_stage4_suite(
+            config=env["cfg"], paths=paths, experiments=["E05", "E08"]
+        )
+        assert (
+            out_zero["eligibility_summary"]["E08"]["statuses"]["runtime"]
+            == CheckStatus.PASS.value
+        )
+        assert out_zero["eligibility_summary"]["E08"]["model_eligibility"] == "ELIGIBLE"
+        assert out_zero["experiments"]["E08"]["runtime_breakdown"]["shared_prep_time_sec"] == 0.0
+        assert out_zero["best_eligible_exp_id"] == "E08"
+
+        m_omit = json.loads(tampered_text)
+        m_omit["runtime_breakdown"] = _pt05_valid_rt_rb(
+            200.0, 42.0, origin="preserved_from_original_fit"
+        )
+        m_omit["runtime_breakdown"].pop("prep_valid", None)
+        e08_p.write_text(json.dumps(m_omit, indent=2), encoding="utf-8")
+        out_omit = run_stage4_suite(
+            config=env["cfg"], paths=paths, experiments=["E05", "E08"]
+        )
+        assert (
+            out_omit["eligibility_summary"]["E08"]["statuses"]["runtime"]
+            == CheckStatus.PASS.value
+        )
+        assert out_omit["eligibility_summary"]["E08"]["model_eligibility"] == "ELIGIBLE"
+        assert out_omit["experiments"]["E08"]["runtime_breakdown"]["shared_prep_time_sec"] == 42.0
+
+        # 5. RAM symmetry check on run_stage4_suite (train.py:17001-17028):
+        #    shared_prep_ram_status="unavailable" + 300.0 -> NOT_MEASURED;
+        #    shared_prep_ram_status="unavailable" + 26000.0 (> 24576.0) -> FAIL / INELIGIBLE
+        m_ram_u = json.loads(e08_p.read_text(encoding="utf-8"))
+        m_ram_u["ram_breakdown"].update(
+            shared_prep_ram_status="unavailable",
+            shared_prep_peak_ram_mb=300.0,
+            ram_status="not_measured",
+            cv_reproduction_peak_ram_mb=None,
+            observed_cv_peak_ram_mb=500.0,
+        )
+        e08_p.write_text(json.dumps(m_ram_u, indent=2), encoding="utf-8")
+        out_ram_u = run_stage4_suite(
+            config=env["cfg"], paths=paths, experiments=["E05", "E08"]
+        )
+        assert (
+            out_ram_u["eligibility_summary"]["E08"]["statuses"]["ram"]
+            == CheckStatus.NOT_MEASURED.value
+        )
+        assert (
+            out_ram_u["eligibility_summary"]["E08"]["model_eligibility"]
+            == "PROVISIONAL_UNMEASURED"
+        )
+
+        m_ram_ex = json.loads(e08_p.read_text(encoding="utf-8"))
+        m_ram_ex["ram_breakdown"].update(
+            shared_prep_ram_status="unavailable",
+            shared_prep_peak_ram_mb=26000.0,
+            ram_status="not_measured",
+            cv_reproduction_peak_ram_mb=None,
+            observed_cv_peak_ram_mb=500.0,
+        )
+        e08_p.write_text(json.dumps(m_ram_ex, indent=2), encoding="utf-8")
+        out_ram_ex = run_stage4_suite(
+            config=env["cfg"], paths=paths, experiments=["E05", "E08"]
+        )
+        assert (
+            out_ram_ex["eligibility_summary"]["E08"]["statuses"]["ram"]
+            == CheckStatus.FAIL.value
+        )
+        assert out_ram_ex["eligibility_summary"]["E08"]["model_eligibility"] == "INELIGIBLE"
+
+
+def test_pt05_l2_02_stale_breakdown_unmeasured_status_and_eff_io(tmp_path: Path) -> None:
+    """PT05-L2-02 (M1): stale breakdown unmeasured status & eff_io_rt / eff_ram_io usage."""
+    thresholds = {"max_train_time_sec": 2700.0, "max_ram_mb": 24576.0, "min_pred": 0.0}
+
+    # (a) Valid stale breakdown (all original components measured) -> PASS / ELIGIBLE
+    m_a = _pt05_base_meta("E05", 100.0, 512.0)
+    m_a["runtime_breakdown"] = _pt05_valid_rt_rb(100.0, 20.0)
+    m_a["runtime_breakdown"]["cv_reproduction_runtime_sec"] = 50.0  # stale (< 100+20)
+    m_a["ram_breakdown"] = _pt05_valid_ram_rb(512.0, 256.0)
+    m_a["ram_breakdown"]["cv_reproduction_peak_ram_mb"] = 100.0  # stale (< 512)
+    el_a = _compute_model_eligibility("E05", m_a, thresholds, n_folds=2)
+    assert el_a["statuses"]["runtime"] == CheckStatus.PASS.value
+    assert el_a["statuses"]["ram"] == CheckStatus.PASS.value
+    assert el_a["model_eligibility"] == "ELIGIBLE"
+
+    # (b1) Stale rb["runtime_status"] == "not_measured" & ram_b["ram_status"] == "not_measured"
+    m_b1_rt = copy.deepcopy(m_a)
+    m_b1_rt["runtime_breakdown"]["runtime_status"] = "not_measured"
+    el_b1_rt = _compute_model_eligibility("E05", m_b1_rt, thresholds, n_folds=2)
+    assert el_b1_rt["statuses"]["runtime"] == CheckStatus.NOT_MEASURED.value
+    assert el_b1_rt["model_eligibility"] == "PROVISIONAL_UNMEASURED"
+
+    m_b1_ram = copy.deepcopy(m_a)
+    m_b1_ram["ram_breakdown"]["ram_status"] = "not_measured"
+    el_b1_ram = _compute_model_eligibility("E05", m_b1_ram, thresholds, n_folds=2)
+    assert el_b1_ram["statuses"]["ram"] == CheckStatus.NOT_MEASURED.value
+    assert el_b1_ram["model_eligibility"] == "PROVISIONAL_UNMEASURED"
+
+    # (c) Top-level not_measured overrides rb="measured" / ram_b="measured"
+    m_c_rt = _pt05_base_meta("E05", 100.0, 512.0)
+    m_c_rt["runtime_status"] = "not_measured"
+    m_c_rt["runtime_breakdown"] = _pt05_valid_rt_rb(100.0, 20.0)
+    el_c_rt = _compute_model_eligibility("E05", m_c_rt, thresholds, n_folds=2)
+    assert el_c_rt["statuses"]["runtime"] == CheckStatus.NOT_MEASURED.value
+    assert el_c_rt["model_eligibility"] == "PROVISIONAL_UNMEASURED"
+
+    m_c_ram = _pt05_base_meta("E05", 100.0, 512.0)
+    m_c_ram["ram_status"] = "not_measured"
+    m_c_ram["ram_breakdown"] = _pt05_valid_ram_rb(512.0, 256.0)
+    el_c_ram = _compute_model_eligibility("E05", m_c_ram, thresholds, n_folds=2)
+    assert el_c_ram["statuses"]["ram"] == CheckStatus.NOT_MEASURED.value
+    assert el_c_ram["model_eligibility"] == "PROVISIONAL_UNMEASURED"
+
+    # (d) obs_max > threshold -> FAIL / INELIGIBLE even when not_measured
+    m_d_rt = copy.deepcopy(m_b1_rt)
+    m_d_rt["runtime_breakdown"]["observed_cv_runtime_sec"] = 2800.0
+    el_d_rt = _compute_model_eligibility("E05", m_d_rt, thresholds, n_folds=2)
+    assert el_d_rt["statuses"]["runtime"] == CheckStatus.FAIL.value
+    assert el_d_rt["model_eligibility"] == "INELIGIBLE"
+
+    m_d_ram = copy.deepcopy(m_b1_ram)
+    m_d_ram["ram_breakdown"]["observed_cv_peak_ram_mb"] = 26000.0
+    el_d_ram = _compute_model_eligibility("E05", m_d_ram, thresholds, n_folds=2)
+    assert el_d_ram["statuses"]["ram"] == CheckStatus.FAIL.value
+    assert el_d_ram["model_eligibility"] == "INELIGIBLE"
+
+    # (e) Stale non-DAG with top-level required_oof_io_* uses eff_io_rt / eff_ram_io
+    m_e = _pt05_base_meta("E05", 1000.0, 512.0)
+    m_e["required_oof_io_runtime_sec"] = 800.0
+    m_e["required_oof_io_peak_ram_mb"] = 25000.0
+    m_e["required_oof_io_ram_status"] = "measured"
+    m_e["runtime_breakdown"] = _pt05_valid_rt_rb(1000.0, 1000.0)
+    m_e["runtime_breakdown"]["cv_reproduction_runtime_sec"] = 500.0
+    m_e["ram_breakdown"] = _pt05_valid_ram_rb(512.0, 300.0)
+    m_e["ram_breakdown"]["cv_reproduction_peak_ram_mb"] = 100.0
+    el_e = _compute_model_eligibility("E05", m_e, thresholds, n_folds=2)
+    assert el_e["statuses"]["runtime"] == CheckStatus.FAIL.value
+    assert el_e["statuses"]["ram"] == CheckStatus.FAIL.value
+    assert el_e["model_eligibility"] == "INELIGIBLE"
+
+    # run_stage4_suite path: stale rb with top-level valid measurements stays consistent
+    env = _build_full_valid_stage4_cache(tmp_path / "ws_l2_02")
+    _pt05_enable_cold_start_series0(env)
+    _pt05_sync_cached_resources(
+        env, prep_rt=20.0, step_rt_by_exp={"E05": 100.0}, step_ram_by_exp={"E05": 512.0}
+    )
+    e05_p = env["paths"].models_dir / "e05_lightgbm_tweedie_meta.json"
+    d05 = json.loads(e05_p.read_text(encoding="utf-8"))
+    d05["runtime_breakdown"]["cv_reproduction_runtime_sec"] = 1.0
+    d05["runtime_breakdown"]["runtime_status"] = "not_measured"
+    d05["ram_breakdown"]["cv_reproduction_peak_ram_mb"] = 10.0
+    d05["ram_breakdown"]["ram_status"] = "not_measured"
+    e05_p.write_text(json.dumps(d05, indent=2), encoding="utf-8")
+    out_s4 = run_stage4_suite(config=env["cfg"], paths=env["paths"], experiments=["E05"])
+    assert out_s4["eligibility_summary"]["E05"]["statuses"]["runtime"] == CheckStatus.PASS.value
+    assert out_s4["eligibility_summary"]["E05"]["statuses"]["ram"] == CheckStatus.PASS.value
+
+
+@pytest.mark.parametrize(
+    "bad_kind", ["nan", "neg_inf", "neg_val", "wrong_shape", "bool_dtype"]
+)
+def test_pt05_l2_03_direct_invalid_baseline_oof_e10_e12(
+    tmp_path: Path,
+    bad_kind: str,
+) -> None:
+    """PT05-L2-03: direct invalid baseline_oof emits INVALID cold_start_diagnostics (E10, E12)."""
+    env = _build_two_fold_lgbm_env(tmp_path / f"ws_l2_03_{bad_kind}")
+    n_f = len(env["fold_splits"])
+    n_s = env["sales_mat"].shape[0]
+    horizon = len(env["fold_splits"][0]["val_idx"])
+    oof_shape = (n_f, n_s, horizon)
+    cand_a = np.ones(oof_shape, dtype=np.float32) * 1.5
+    cand_b = np.ones(oof_shape, dtype=np.float32) * 2.5
+    valid_base = np.ones(oof_shape, dtype=np.float32)
+    bad_base = _pt05_l2_build_invalid_oof(bad_kind, oof_shape)
+
+    cfg_fast = copy.deepcopy(env["cfg"])
+    cfg_fast["stage4"]["ensemble"] = {
+        "n_random_starts": 2,
+        "max_opt_iter": 10,
+        "check_reconciliation": True,
+        "calibration_bounds": [0.9, 1.1],
+    }
+    cfg_fast["stage4"]["e11_e13"] = {
+        "l9_dataset": {"stride": 2, "min_origin": 20, "clip_bounds": [0.75, 1.25]},
+        "l9_lgbm": {"n_estimators": 2, "early_stopping_rounds": 1},
+    }
+    thresholds = dict(cfg_fast["satisficing_thresholds"])
+    dw = env["store"].day_wm_yr_wk
+
+    # Baseline (baseline_oof=None without E00 on disk) + positive control + invalid baseline_oof
+    for eid in ("E10", "E12"):
+        p_none = M5Paths.from_root(tmp_path / f"{eid}_{bad_kind}_none")
+        p_pos = M5Paths.from_root(tmp_path / f"{eid}_{bad_kind}_pos")
+        p_bad = M5Paths.from_root(tmp_path / f"{eid}_{bad_kind}_bad")
+        if eid == "E10":
+            res_none = train_mod.run_e10_oof_blend_and_reconciliation(
+                candidate_oofs={"E05_lgbm": cand_a, "E08_xgb": cand_b},
+                sales_val_df=env["sales_df"],
+                sales_mat=env["sales_mat"],
+                price_mat=env["price_mat"],
+                evaluator=env["ev"],
+                fold_splits=env["fold_splits"],
+                cfg=cfg_fast,
+                paths=p_none,
+                best_single_wrmsse=1.0,
+                log_to_csv=False,
+                day_wm_yr_wk=dw,
+                baseline_oof=None,
+            )
+            res_pos = train_mod.run_e10_oof_blend_and_reconciliation(
+                candidate_oofs={"E05_lgbm": cand_a, "E08_xgb": cand_b},
+                sales_val_df=env["sales_df"],
+                sales_mat=env["sales_mat"],
+                price_mat=env["price_mat"],
+                evaluator=env["ev"],
+                fold_splits=env["fold_splits"],
+                cfg=cfg_fast,
+                paths=p_pos,
+                best_single_wrmsse=1.0,
+                log_to_csv=False,
+                day_wm_yr_wk=dw,
+                baseline_oof=valid_base,
+            )
+            res_bad = train_mod.run_e10_oof_blend_and_reconciliation(
+                candidate_oofs={"E05_lgbm": cand_a, "E08_xgb": cand_b},
+                sales_val_df=env["sales_df"],
+                sales_mat=env["sales_mat"],
+                price_mat=env["price_mat"],
+                evaluator=env["ev"],
+                fold_splits=env["fold_splits"],
+                cfg=cfg_fast,
+                paths=p_bad,
+                best_single_wrmsse=1.0,
+                log_to_csv=False,
+                day_wm_yr_wk=dw,
+                baseline_oof=bad_base,
+            )
+        else:
+            res_none = run_e12_l9_reconciliation(
+                base_oof=cand_a,
+                sales_val_df=env["sales_df"],
+                calendar_df=env["cal_df"],
+                sales_mat=env["sales_mat"],
+                price_mat=env["price_mat"],
+                day_cols=env["day_cols"],
+                evaluator=env["ev"],
+                fold_splits=env["fold_splits"],
+                cfg=cfg_fast,
+                paths=p_none,
+                reference_wrmsse=1.0,
+                save_models=False,
+                log_to_csv=False,
+                day_wm_yr_wk=dw,
+                baseline_oof=None,
+            )
+            res_pos = run_e12_l9_reconciliation(
+                base_oof=cand_a,
+                sales_val_df=env["sales_df"],
+                calendar_df=env["cal_df"],
+                sales_mat=env["sales_mat"],
+                price_mat=env["price_mat"],
+                day_cols=env["day_cols"],
+                evaluator=env["ev"],
+                fold_splits=env["fold_splits"],
+                cfg=cfg_fast,
+                paths=p_pos,
+                reference_wrmsse=1.0,
+                save_models=False,
+                log_to_csv=False,
+                day_wm_yr_wk=dw,
+                baseline_oof=valid_base,
+            )
+            res_bad = run_e12_l9_reconciliation(
+                base_oof=cand_a,
+                sales_val_df=env["sales_df"],
+                calendar_df=env["cal_df"],
+                sales_mat=env["sales_mat"],
+                price_mat=env["price_mat"],
+                day_cols=env["day_cols"],
+                evaluator=env["ev"],
+                fold_splits=env["fold_splits"],
+                cfg=cfg_fast,
+                paths=p_bad,
+                reference_wrmsse=1.0,
+                save_models=False,
+                log_to_csv=False,
+                day_wm_yr_wk=dw,
+                baseline_oof=bad_base,
+            )
+
+        assert res_none.get("cold_start_diagnostics") is None
+        assert res_pos.get("cold_start_diagnostics") is not None
+        cs_bad = res_bad.get("cold_start_diagnostics")
+        assert isinstance(cs_bad, dict)
+        assert cs_bad["cold_start_status"] == CheckStatus.INVALID.value
+        assert cs_bad["cold_start_ok"] is False
+        assert cs_bad["reason"] == "invalid_baseline_oof"
+        assert cs_bad["max_cold_recent_ratio"] is None
+        assert cs_bad["max_unseen_in_train_ratio"] is None
+        assert "cold_start_max_ratio=N/A/N/A (INVALID)" in str(res_bad["notes"])
+
+        oof_none = np.load(res_none["oof_path"], allow_pickle=False)
+        oof_bad = np.load(res_bad["oof_path"], allow_pickle=False)
+        assert float(np.max(np.abs(oof_bad - oof_none))) == 0.0
+        assert float(res_bad["val_wrmsse_mean"]) == pytest.approx(
+            float(res_none["val_wrmsse_mean"]), abs=1e-12
+        )
+
+        el_bad = _assess_experiment_eligibility(
+            eid,
+            copy.deepcopy(res_bad),
+            thresholds,
+            baseline_oof=bad_base,
+            sales_mat=env["sales_mat"],
+            price_mat=env["price_mat"],
+            day_wm_yr_wk=dw,
+            fold_splits=env["fold_splits"],
+        )
+        assert el_bad["statuses"]["cold_start"] == CheckStatus.INVALID.value
+        assert el_bad["model_eligibility"] == "INELIGIBLE"
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="PyTorch ('torch') is required for E13")
+@pytest.mark.parametrize(
+    "bad_kind", ["nan", "neg_inf", "neg_val", "wrong_shape", "bool_dtype"]
+)
+def test_pt05_l2_03_direct_invalid_baseline_oof_e13(
+    tmp_path: Path,
+    bad_kind: str,
+) -> None:
+    """PT05-L2-03: direct invalid baseline_oof emits INVALID cold_start_diagnostics on E13."""
+    _ = pytest.importorskip("torch")
+    env = _build_two_fold_lgbm_env(tmp_path / f"ws_l2_03_e13_{bad_kind}")
+    n_f = len(env["fold_splits"])
+    n_s = env["sales_mat"].shape[0]
+    horizon = len(env["fold_splits"][0]["val_idx"])
+    oof_shape = (n_f, n_s, horizon)
+    base_oof_in = np.ones(oof_shape, dtype=np.float32)
+    valid_base = np.ones(oof_shape, dtype=np.float32)
+    bad_base = _pt05_l2_build_invalid_oof(bad_kind, oof_shape)
+
+    cfg_e13 = copy.deepcopy(env["cfg"])
+    cfg_e13["stage4"]["e11_e13"] = {
+        "l9_dataset": {"stride": 2, "min_origin": 20, "clip_bounds": [0.75, 1.25]},
+        "e13_mlp": {
+            "hidden_dim": 16,
+            "dropout": 0.0,
+            "max_epochs": 2,
+            "batch_size": 32,
+            "lr": 1e-3,
+            "patience": 2,
+            "prefer_gpu": False,
+        },
+    }
+    thresholds = dict(cfg_e13["satisficing_thresholds"])
+    dw = env["store"].day_wm_yr_wk
+
+    res_none = run_e13_mlp_l9_reconciliation(
+        base_oof=base_oof_in,
+        sales_val_df=env["sales_df"],
+        calendar_df=env["cal_df"],
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        day_cols=env["day_cols"],
+        evaluator=env["ev"],
+        fold_splits=env["fold_splits"],
+        cfg=cfg_e13,
+        paths=M5Paths.from_root(tmp_path / f"e13_{bad_kind}_none"),
+        reference_wrmsse=1.0,
+        save_models=True,
+        log_to_csv=False,
+        day_wm_yr_wk=dw,
+        baseline_oof=None,
+    )
+    res_pos = run_e13_mlp_l9_reconciliation(
+        base_oof=base_oof_in,
+        sales_val_df=env["sales_df"],
+        calendar_df=env["cal_df"],
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        day_cols=env["day_cols"],
+        evaluator=env["ev"],
+        fold_splits=env["fold_splits"],
+        cfg=cfg_e13,
+        paths=M5Paths.from_root(tmp_path / f"e13_{bad_kind}_pos"),
+        reference_wrmsse=1.0,
+        save_models=True,
+        log_to_csv=False,
+        day_wm_yr_wk=dw,
+        baseline_oof=valid_base,
+    )
+    res_bad = run_e13_mlp_l9_reconciliation(
+        base_oof=base_oof_in,
+        sales_val_df=env["sales_df"],
+        calendar_df=env["cal_df"],
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        day_cols=env["day_cols"],
+        evaluator=env["ev"],
+        fold_splits=env["fold_splits"],
+        cfg=cfg_e13,
+        paths=M5Paths.from_root(tmp_path / f"e13_{bad_kind}_bad"),
+        reference_wrmsse=1.0,
+        save_models=True,
+        log_to_csv=False,
+        day_wm_yr_wk=dw,
+        baseline_oof=bad_base,
+    )
+
+    assert res_none.get("cold_start_diagnostics") is None
+    assert res_pos.get("cold_start_diagnostics") is not None
+    cs_bad = res_bad.get("cold_start_diagnostics")
+    assert isinstance(cs_bad, dict)
+    assert cs_bad["cold_start_status"] == CheckStatus.INVALID.value
+    assert cs_bad["cold_start_ok"] is False
+    assert cs_bad["reason"] == "invalid_baseline_oof"
+    assert "cold_start_max_ratio=N/A/N/A (INVALID)" in str(res_bad["notes"])
+    assert float(
+        np.max(
+            np.abs(
+                np.load(res_bad["oof_path"], allow_pickle=False)
+                - np.load(res_none["oof_path"], allow_pickle=False)
+            )
+        )
+    ) == 0.0
+    assert float(res_bad["val_wrmsse_mean"]) == pytest.approx(
+        float(res_none["val_wrmsse_mean"]), abs=1e-12
+    )
+    el_bad = _assess_experiment_eligibility(
+        "E13",
+        copy.deepcopy(res_bad),
+        thresholds,
+        baseline_oof=bad_base,
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        day_wm_yr_wk=dw,
+        fold_splits=env["fold_splits"],
+    )
+    assert el_bad["statuses"]["cold_start"] == CheckStatus.INVALID.value
+    assert el_bad["model_eligibility"] == "INELIGIBLE"
+
+
+def test_pt05_l2_04_within_session_cs_reuse_and_strict_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PT05-L2-04: within-session cold-start reuse, 0 dup E11 calls, strict binding."""
+    env = _build_full_valid_stage4_cache(tmp_path / "ws_l2_04")
+    _pt05_enable_cold_start_series0(env)
+    paths = env["paths"]
+    _pt05_sync_cached_resources(env)
+    out_seed = run_stage4_suite(config=env["cfg"], paths=paths, experiments=["E11"])
+    e11_meta = copy.deepcopy(out_seed["experiments"]["E11"])
+    e11_oof_p = paths.models_dir / str(e11_meta["oof_path"])
+    e11_oof = np.load(e11_oof_p, allow_pickle=False)
+
+    cal_df = pd.read_csv(paths.raw_data_dir / "calendar.csv")
+    day_cols = [f"d_{i + 1}" for i in range(env["sales_mat"].shape[1])]
+    day_wk = cal_df.set_index("d").loc[day_cols, "wm_yr_wk"].to_numpy(dtype=np.int64)
+    thresholds = dict(env["cfg"]["satisficing_thresholds"])
+    rw_cfg, mr_cfg, _ = train_mod._resolve_cold_start_config(thresholds)
+    verified_e00 = train_mod._resolve_verified_e00_artifact(
+        paths.models_dir,
+        evaluator=env["evaluator"],
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        fold_splits=env["fold_splits"],
+        cfg=env["cfg"],
+        weight_window_days=int(env["cfg"]["cv"]["weight_window_days"]),
+    )
+    assert verified_e00["status"] == "ok"
+    cs_ctx_sha = train_mod._compute_cold_start_eval_context_sha256(
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        day_wm_yr_wk=day_wk,
+        fold_splits=env["fold_splits"],
+        sku_order_sha256=env["evaluator"].sku_order_sha256,
+        hierarchy_sha256=env["evaluator"].hierarchy_sha256,
+        e00_eval_context_sha256=verified_e00.get("eval_context_sha256"),
+        seasonality=verified_e00.get("seasonality"),
+        recent_weeks=rw_cfg,
+        max_ratio=mr_cfg,
+    )
+    verified_cs = copy.deepcopy(e11_meta["cold_start_diagnostics"])
+    verified_cs["cold_start_eval_context_sha256"] = cs_ctx_sha
+    verified_cs["diagnostics_sha256"] = _compute_cold_start_diagnostics_sha256(verified_cs)
+
+    orig_eval_cs = train_mod.evaluate_cold_start_bound
+    calls = {"n": 0}
+
+    def _spy_eval_cs(*a: Any, **kw: Any) -> dict[str, Any]:
+        oof_arg = a[0] if a else kw.get("oof_preds")
+        if oof_arg is not None and np.array_equal(oof_arg, e11_oof):
+            calls["n"] += 1
+        return orig_eval_cs(*a, **kw)
+
+    # Baseline direct evaluation without verified_cold_start_eval
+    el_ref = _assess_experiment_eligibility(
+        "E11",
+        copy.deepcopy(e11_meta),
+        thresholds,
+        baseline_oof=verified_e00["oof_arr"],
+        sales_mat=env["sales_mat"],
+        price_mat=env["price_mat"],
+        day_wm_yr_wk=day_wk,
+        fold_splits=env["fold_splits"],
+        models_dir=paths.models_dir,
+        verified_e00=verified_e00,
+        verified_oof_arr=e11_oof,
+        verified_cold_start_eval=None,
+        cold_start_eval_ctx_sha256=cs_ctx_sha,
+        evaluator=env["evaluator"],
+        cfg=env["cfg"],
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(train_mod, "evaluate_cold_start_bound", _spy_eval_cs)
+
+        # 1. Direct reuse -> 0 calls and identical output
+        calls["n"] = 0
+        el_reused = _assess_experiment_eligibility(
+            "E11",
+            copy.deepcopy(e11_meta),
+            thresholds,
+            baseline_oof=verified_e00["oof_arr"],
+            sales_mat=env["sales_mat"],
+            price_mat=env["price_mat"],
+            day_wm_yr_wk=day_wk,
+            fold_splits=env["fold_splits"],
+            models_dir=paths.models_dir,
+            verified_e00=verified_e00,
+            verified_oof_arr=e11_oof,
+            verified_cold_start_eval=copy.deepcopy(verified_cs),
+            cold_start_eval_ctx_sha256=cs_ctx_sha,
+            evaluator=env["evaluator"],
+            cfg=env["cfg"],
+        )
+        assert calls["n"] == 0
+        assert el_reused["model_eligibility"] == el_ref["model_eligibility"] == "ELIGIBLE"
+        assert el_reused["statuses"] == el_ref["statuses"]
+
+        # 2. Cached run_stage4_suite(experiments=["E11"]) -> 1 call (_try_load_cached_meta), 0 dup
+        calls["n"] = 0
+        out_cached = run_stage4_suite(config=env["cfg"], paths=paths, experiments=["E11"])
+        assert calls["n"] == 1
+        assert out_cached["eligibility_summary"]["E11"]["model_eligibility"] == "ELIGIBLE"
+        assert out_cached["best_eligible_exp_id"] == "E11"
+        assert float(out_cached["experiments"]["E11"]["val_wrmsse_mean"]) == pytest.approx(
+            float(out_seed["experiments"]["E11"]["val_wrmsse_mean"]), abs=1e-12
+        )
+
+        # 3. Negative controls: every mismatch MUST miss & recompute (calls["n"] >= 1)
+        def _resign(cs_d: dict[str, Any]) -> dict[str, Any]:
+            out = copy.deepcopy(cs_d)
+            out["diagnostics_sha256"] = _compute_cold_start_diagnostics_sha256(out)
+            return out
+
+        def _expect_miss(
+            *,
+            meta_mod: dict[str, Any] | None = None,
+            cs_mod: dict[str, Any] | None = None,
+            e00_mod: dict[str, Any] | None = None,
+            s_mat: np.ndarray | None = None,
+            p_mat: np.ndarray | None = None,
+            dw_arg: np.ndarray | None = None,
+            fs_arg: list[dict[str, Any]] | None = None,
+            ctx_sha_arg: str | None = cs_ctx_sha,
+            base_oof_arg: np.ndarray | None = verified_e00["oof_arr"],
+        ) -> None:
+            calls["n"] = 0
+            _assess_experiment_eligibility(
+                "E11",
+                copy.deepcopy(meta_mod if meta_mod is not None else e11_meta),
+                thresholds,
+                baseline_oof=base_oof_arg,
+                sales_mat=s_mat if s_mat is not None else env["sales_mat"],
+                price_mat=p_mat if p_mat is not None else env["price_mat"],
+                day_wm_yr_wk=dw_arg if dw_arg is not None else day_wk,
+                fold_splits=fs_arg if fs_arg is not None else env["fold_splits"],
+                models_dir=paths.models_dir,
+                verified_e00=e00_mod if e00_mod is not None else verified_e00,
+                verified_oof_arr=e11_oof,
+                verified_cold_start_eval=copy.deepcopy(
+                    cs_mod if cs_mod is not None else verified_cs
+                ),
+                cold_start_eval_ctx_sha256=ctx_sha_arg,
+                evaluator=env["evaluator"],
+                cfg=env["cfg"],
+            )
+            assert calls["n"] >= 1
+
+        # Mutated verified_cs metadata fields
+        for k, val in (
+            ("recent_weeks_threshold", rw_cfg + 1),
+            ("max_allowed_ratio", mr_cfg + 0.5),
+            ("candidate_exp_id", "E08"),
+            ("candidate_oof_sha256", "1" * 64),
+            ("e00_oof_sha256", "2" * 64),
+            ("e00_meta_sha256", "3" * 64),
+            ("e00_fit_context_sha256", "4" * 64),
+            ("seasonality", 14),
+            ("cold_start_protocol_version", "legacy_v0"),
+            ("eval_context_sha256", "5" * 64),
+        ):
+            mut = copy.deepcopy(verified_cs)
+            mut[k] = val
+            _expect_miss(cs_mod=_resign(mut))
+
+        # Mutated diagnostics_sha256 (invalid digest)
+        mut_dsha = copy.deepcopy(verified_cs)
+        mut_dsha["diagnostics_sha256"] = "f" * 64
+        _expect_miss(cs_mod=mut_dsha)
+
+        # Missing data["oof_sha256"]
+        meta_no_sha = copy.deepcopy(e11_meta)
+        meta_no_sha.pop("oof_sha256", None)
+        _expect_miss(meta_mod=meta_no_sha)
+
+        # Mutated e00_art_ref fields
+        for ek, ev in (
+            ("oof_sha256", "a" * 64),
+            ("meta_sha256", "b" * 64),
+            ("fit_context_sha256", "c" * 64),
+            ("seasonality", 28),
+        ):
+            e00_m = dict(verified_e00)
+            e00_m[ek] = ev
+            _expect_miss(e00_mod=e00_m)
+
+        # Live inputs changed while cold_start_eval_ctx_sha256=None -> MUST detect via live ctx hash
+        s_mut = env["sales_mat"].copy()
+        s_mut[0, env["fold_splits"][0]["val_idx"][0]] += 3.0
+        _expect_miss(s_mat=s_mut, ctx_sha_arg=None)
+
+        p_mut = env["price_mat"].copy()
+        p_mut[1, 0] = np.nan
+        _expect_miss(p_mat=p_mut, ctx_sha_arg=None)
+
+        dw_mut = day_wk.copy()
+        dw_mut[-1] += 1
+        _expect_miss(dw_arg=dw_mut, ctx_sha_arg=None)
+
+        fs_mut = copy.deepcopy(env["fold_splits"])
+        fs_mut[0]["val_idx"] = fs_mut[0]["val_idx"][:-1]
+        _expect_miss(fs_arg=fs_mut, ctx_sha_arg=None)
+
+        # Custom baseline_oof differing from verified_e00["oof_arr"] -> MUST miss & recompute
+        custom_base = verified_e00["oof_arr"] + np.float32(5.0)
+        _expect_miss(base_oof_arg=custom_base)
+
+        # Forged disk cold_start_diagnostics with self-consistent sha256 (verified_cs=None)
+        forged_cs = copy.deepcopy(verified_cs)
+        forged_cs["cold_start_status"] = CheckStatus.FAIL.value
+        forged_cs["cold_start_ok"] = False
+        forged_cs["max_cold_recent_ratio"] = 99.0
+        forged_cs["diagnostics_sha256"] = _compute_cold_start_diagnostics_sha256(forged_cs)
+        m_forged = copy.deepcopy(e11_meta)
+        m_forged["cold_start_diagnostics"] = forged_cs
+        calls["n"] = 0
+        el_forged = _assess_experiment_eligibility(
+            "E11",
+            m_forged,
+            thresholds,
+            baseline_oof=verified_e00["oof_arr"],
+            sales_mat=env["sales_mat"],
+            price_mat=env["price_mat"],
+            day_wm_yr_wk=day_wk,
+            fold_splits=env["fold_splits"],
+            models_dir=paths.models_dir,
+            verified_e00=verified_e00,
+            verified_oof_arr=e11_oof,
+            verified_cold_start_eval=None,
+            cold_start_eval_ctx_sha256=cs_ctx_sha,
+            evaluator=env["evaluator"],
+            cfg=env["cfg"],
+        )
+        assert calls["n"] >= 1
+        assert el_forged["statuses"]["cold_start"] == CheckStatus.PASS.value
+
+        # Cross-session invalid E00 isolation
+        calls["n"] = 0
+        el_bad_e00 = _assess_experiment_eligibility(
+            "E11",
+            copy.deepcopy(e11_meta),
+            thresholds,
+            sales_mat=env["sales_mat"],
+            price_mat=env["price_mat"],
+            day_wm_yr_wk=day_wk,
+            fold_splits=env["fold_splits"],
+            models_dir=paths.models_dir,
+            verified_e00={"status": "invalid", "reason": "tampered_e00"},
+            verified_oof_arr=e11_oof,
+            verified_cold_start_eval=copy.deepcopy(verified_cs),
+            cold_start_eval_ctx_sha256=cs_ctx_sha,
+            evaluator=env["evaluator"],
+            cfg=env["cfg"],
+        )
+        assert calls["n"] == 0
+        assert el_bad_e00["statuses"]["cold_start"] == CheckStatus.INVALID.value
+        assert el_bad_e00["model_eligibility"] == "INELIGIBLE"
+
+
+@pytest.mark.parametrize(
+    ("cs_status", "cs_ok", "r_rec", "r_uns", "expected_label"),
+    [
+        ("PASS", True, 0.90, 0.85, "0.9000/0.8500 (PASS<=1.25x)"),
+        ("FAIL", False, 1.50, 1.60, "1.5000/1.6000 (FAIL>1.25x)"),
+        ("INVALID", False, None, None, "N/A/N/A (INVALID)"),
+        ("NOT_MEASURED", False, None, None, "N/A/N/A (NOT_MEASURED)"),
+        ("NO_SAMPLES", False, None, None, "N/A/N/A (NO_SAMPLES)"),
+    ],
+)
+@pytest.mark.parametrize("suffix", ["", ", ", " [E00]"])
+@pytest.mark.parametrize("prefix", ["", "; "])
+def test_pt05_l2_05_format_cold_start_note_tag_matrix(
+    cs_status: str,
+    cs_ok: bool,
+    r_rec: float | None,
+    r_uns: float | None,
+    expected_label: str,
+    suffix: str,
+    prefix: str,
+) -> None:
+    """PT05-L2-05: _format_cold_start_note_tag emits FAIL>{max:.2f}x for all prefix/suffix."""
+    diag = {
+        "max_cold_recent_ratio": r_rec,
+        "max_unseen_in_train_ratio": r_uns,
+        "cold_start_ok": cs_ok,
+        "cold_start_status": cs_status,
+        "max_allowed_ratio": 1.25,
+    }
+    got = train_mod._format_cold_start_note_tag(diag, prefix=prefix, suffix=suffix)
+    assert got == f"{prefix}cold_start_max_ratio={expected_label}{suffix}"
+    assert "FAIL<=" not in got
+    assert train_mod._format_cold_start_note_tag(None, prefix=prefix, suffix=suffix) == ""
+    assert (
+        train_mod._format_cold_start_note_tag(
+            {"cold_start_ok": False}, prefix=prefix, suffix=suffix
+        )
+        == ""
+    )
+
+
+def test_pt05_l2_05_live_e10_e12_notes_and_csv_fail_gt(tmp_path: Path) -> None:
+    """PT05-L2-05 live check: E10/E12 notes & experiments.csv contain FAIL>0.01x, never FAIL<=."""
+    env = _build_two_fold_lgbm_env(tmp_path / "ws_l2_05_live")
+    n_f = len(env["fold_splits"])
+    n_s = env["sales_mat"].shape[0]
+    horizon = len(env["fold_splits"][0]["val_idx"])
+    # Make series 0 unseen in Fold 0 train (released at Fold 0 val) with zero unreleased sales
+    pm = env["price_mat"].copy()
+    sm = env["sales_mat"].copy()
+    sdf = env["sales_df"].copy()
+    unrel_end = int(env["fold_splits"][0]["train_idx"][-1]) + 1
+    pm[0, :unrel_end] = np.nan
+    sm[0, :unrel_end] = 0.0
+    for dc in env["day_cols"][:unrel_end]:
+        sdf.loc[sdf.index[0], dc] = 0.0
+    base_oof = np.stack(
+        [sm[:, sp["val_idx"]] for sp in env["fold_splits"]], axis=0
+    ).astype(np.float32)
+    base_oof[:, 0, :] = np.maximum(0.0, base_oof[:, 0, :] - 0.5)
+    cand_a = np.ones((n_f, n_s, horizon), dtype=np.float32) * 3.0
+    cand_b = np.ones((n_f, n_s, horizon), dtype=np.float32) * 4.0
+
+    cfg = copy.deepcopy(env["cfg"])
+    cfg["satisficing_thresholds"]["cold_start_max_ratio"] = 0.01
+    cfg["stage4"]["ensemble"] = {
+        "n_random_starts": 2,
+        "max_opt_iter": 10,
+        "check_reconciliation": True,
+        "calibration_bounds": [0.9, 1.1],
+    }
+    cfg["stage4"]["e11_e13"] = {
+        "l9_dataset": {"stride": 2, "min_origin": 20, "clip_bounds": [0.75, 1.25]},
+        "l9_lgbm": {"n_estimators": 2, "early_stopping_rounds": 1},
+    }
+    dw = env["store"].day_wm_yr_wk
+
+    res10 = train_mod.run_e10_oof_blend_and_reconciliation(
+        candidate_oofs={"E05_lgbm": cand_a, "E08_xgb": cand_b},
+        sales_val_df=sdf,
+        sales_mat=sm,
+        price_mat=pm,
+        evaluator=env["ev"],
+        fold_splits=env["fold_splits"],
+        cfg=cfg,
+        paths=env["paths"],
+        best_single_wrmsse=1.0,
+        log_to_csv=True,
+        day_wm_yr_wk=dw,
+        baseline_oof=base_oof,
+    )
+    res12 = run_e12_l9_reconciliation(
+        base_oof=cand_a,
+        sales_val_df=sdf,
+        calendar_df=env["cal_df"],
+        sales_mat=sm,
+        price_mat=pm,
+        day_cols=env["day_cols"],
+        evaluator=env["ev"],
+        fold_splits=env["fold_splits"],
+        cfg=cfg,
+        paths=env["paths"],
+        reference_wrmsse=1.0,
+        save_models=False,
+        log_to_csv=True,
+        day_wm_yr_wk=dw,
+        baseline_oof=base_oof,
+    )
+    csv_df = pd.read_csv(env["paths"].reports_dir / "experiments.csv")
+    for eid, res_obj in (("E10", res10), ("E12", res12)):
+        assert res_obj["cold_start_diagnostics"]["cold_start_status"] == CheckStatus.FAIL.value
+        assert "(FAIL>0.01x)" in str(res_obj["notes"])
+        assert "FAIL<=" not in str(res_obj["notes"])
+        row_notes = str(csv_df[csv_df["exp_id"] == eid].iloc[-1]["notes"])
+        assert "(FAIL>0.01x)" in row_notes
+        assert "FAIL<=" not in row_notes
+
+
+def test_pt05_l2_06_e10_empty_candidate_tokens_rejected() -> None:
+    """PT05-L2-06 (CH_08): empty/whitespace/non-str E10 tokens rejected; valid 0.0 LOFO kept."""
+    thresholds = {"max_train_time_sec": 2700.0, "max_ram_mb": 24576.0, "min_pred": 0.0}
+
+    for bad_cands in (
+        ["E02_lgbm", ""],
+        ["E02_lgbm", "   "],
+        ["E02_lgbm", "_suffix"],
+        ["E02_lgbm", None],
+    ):
+        for lofo_w in (None, [[1.0, 0.0], [1.0, 0.0]]):
+            m_bad = _pt05_base_meta("E10", 10.0, 500.0)
+            m_bad["candidate_names"] = list(bad_cands)
+            m_bad["lofo_weights_per_fold"] = lofo_w
+            m_bad["consensus_weights"] = {"E02_lgbm": 1.0}
+            m_bad["runtime_breakdown"] = _pt05_valid_rt_rb(
+                10.0, 5.0, ["E02"], 10.0, exp_id="E10"
+            )
+            m_bad["ram_breakdown"] = _pt05_valid_ram_rb(
+                500.0, 300.0, ["E02"], exp_id="E10"
+            )
+            dep = train_mod._resolve_participating_dependencies(
+                "E10", m_bad, expected_n_folds=2
+            )
+            assert dep["dep_status"] == CheckStatus.INVALID.value
+            assert "" not in dep["participating_cv_ancestors"]
+            assert "" not in dep["serving_consensus_ancestors"]
+            assert "" not in dep["full_suite_candidates"]
+
+            el_bad = _compute_model_eligibility("E10", m_bad, thresholds, n_folds=2)
+            assert el_bad["statuses"]["runtime"] == CheckStatus.INVALID.value
+            assert el_bad["statuses"]["ram"] == CheckStatus.INVALID.value
+            assert el_bad["model_eligibility"] == "INELIGIBLE"
+
+    # Empty/whitespace key in consensus_weights -> INVALID
+    m_cw = _pt05_base_meta("E10", 10.0, 500.0)
+    m_cw["candidate_names"] = ["E02_lgbm"]
+    m_cw["lofo_weights_per_fold"] = [[1.0], [1.0]]
+    m_cw["consensus_weights"] = {"E02_lgbm": 1.0, "": 0.0}
+    m_cw["runtime_breakdown"] = _pt05_valid_rt_rb(10.0, 5.0, ["E02"], 10.0, exp_id="E10")
+    m_cw["ram_breakdown"] = _pt05_valid_ram_rb(500.0, 300.0, ["E02"], exp_id="E10")
+    dep_cw = train_mod._resolve_participating_dependencies("E10", m_cw, expected_n_folds=2)
+    assert dep_cw["dep_status"] == CheckStatus.INVALID.value
+    el_cw = _compute_model_eligibility("E10", m_cw, thresholds, n_folds=2)
+    assert el_cw["statuses"]["runtime"] == CheckStatus.INVALID.value
+    assert el_cw["statuses"]["ram"] == CheckStatus.INVALID.value
+    assert el_cw["model_eligibility"] == "INELIGIBLE"
+
+    # Positive controls
+    # 1. candidate_names=None -> NOT_MEASURED / PROVISIONAL_UNMEASURED
+    m_none = _pt05_base_meta("E10", 10.0, 500.0)
+    m_none.pop("candidate_names", None)
+    m_none.pop("lofo_weights_per_fold", None)
+    m_none["runtime_breakdown"] = _pt05_valid_rt_rb(10.0, 5.0, [], 0.0, exp_id="E10")
+    m_none["ram_breakdown"] = _pt05_valid_ram_rb(500.0, 300.0, [], exp_id="E10")
+    dep_none = train_mod._resolve_participating_dependencies("E10", m_none, expected_n_folds=2)
+    assert dep_none["dep_status"] == CheckStatus.NOT_MEASURED.value
+    el_none = _compute_model_eligibility("E10", m_none, thresholds, n_folds=2)
+    assert el_none["model_eligibility"] == "PROVISIONAL_UNMEASURED"
+
+    # 2. Valid 0.0 LOFO weight ["E05_lgbm", "E08_xgb"] with [[1.0, 0.0], [1.0, 0.0]] -> ELIGIBLE
+    m_zero_lofo = _pt05_base_meta("E10", 10.0, 500.0)
+    m_zero_lofo["candidate_names"] = ["E05_lgbm", "E08_xgb"]
+    m_zero_lofo["lofo_weights_per_fold"] = [[1.0, 0.0], [1.0, 0.0]]
+    m_zero_lofo["consensus_weights"] = {"E05_lgbm": 1.0, "E08_xgb": 0.0}
+    m_zero_lofo["runtime_breakdown"] = _pt05_valid_rt_rb(
+        10.0, 5.0, ["E05"], 10.0, exp_id="E10"
+    )
+    m_zero_lofo["ram_breakdown"] = _pt05_valid_ram_rb(
+        500.0, 300.0, ["E05"], exp_id="E10"
+    )
+    dep_zl = train_mod._resolve_participating_dependencies(
+        "E10", m_zero_lofo, expected_n_folds=2
+    )
+    assert dep_zl["dep_status"] == "ok"
+    assert dep_zl["participating_cv_ancestors"] == ["E05"]
+    el_zl = _compute_model_eligibility("E10", m_zero_lofo, thresholds, n_folds=2)
+    assert el_zl["model_eligibility"] == "ELIGIBLE"
+
+    # 3. Fold-0 uniform [[0.5, 0.5], [1.0, 0.0]] -> ELIGIBLE (both E05, E08 participated)
+    m_uni = copy.deepcopy(m_zero_lofo)
+    m_uni["lofo_weights_per_fold"] = [[0.5, 0.5], [1.0, 0.0]]
+    m_uni["runtime_breakdown"] = _pt05_valid_rt_rb(
+        10.0, 5.0, ["E05", "E08"], 20.0, exp_id="E10"
+    )
+    m_uni["ram_breakdown"] = _pt05_valid_ram_rb(
+        500.0, 300.0, ["E05", "E08"], exp_id="E10"
+    )
+    dep_uni = train_mod._resolve_participating_dependencies("E10", m_uni, expected_n_folds=2)
+    assert dep_uni["dep_status"] == "ok"
+    assert dep_uni["participating_cv_ancestors"] == ["E05", "E08"]
+    el_uni = _compute_model_eligibility("E10", m_uni, thresholds, n_folds=2)
+    assert el_uni["model_eligibility"] == "ELIGIBLE"
